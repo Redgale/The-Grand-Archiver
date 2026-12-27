@@ -134,3 +134,7 @@ These need a Chromium from Playwright. `modes.mjs` also tests Firefox if Playwri
 | `src/gui.rt`, `src/ui/` | the app's window |
 | `src/runtime/runtime.js` | the network, addresses and storage inside an archive |
 | `src/runtime/threads.js` | imaginary threads |
+
+## License
+
+MIT, see [LICENSE](LICENSE). That covers this program, and the small runtime it puts into each archive. The sites and games inside an archive still belong to whoever made them.
