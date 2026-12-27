@@ -9,6 +9,7 @@ const before = s.log.length;
 const p = await b.newPage(), seen = watch(p);
 await p.goto(file('basic.html')); await p.waitForFunction('window.DONE', null, {timeout: 20000}).catch(() => { console.log('ARCHIVE NOT DONE'); bad++; });
 const got = await p.evaluate('window.R || {}');
+if (Object.keys(want).length < 50) { bad++; console.log('  FAIL only', Object.keys(want).length, 'checks ran on the site itself'); }
 const allowed = {}; // differences by design
 for (const k in want) if (JSON.stringify(want[k]) !== JSON.stringify(got[k]) && !(k in allowed)) { bad++; console.log(`  DIFF ${k}\n    live:    ${want[k]}\n    archive: ${got[k]}`); }
 const expect = async (n, f) => { let r; try { r = await f(); } catch (e) { r = String(e).slice(0, 300); } if (r !== true) { bad++; console.log('  FAIL', n, r); } };

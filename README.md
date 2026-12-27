@@ -56,6 +56,16 @@ This works for Emscripten's pthreads (tested with mutexes, condition variables, 
 
 For those, and for full speed, choose **Open with real threads** in the app, or `grand-archiver serve FILE`. That serves the file from your own computer with the headers browsers ask for.
 
+## Sites it was tried on
+
+In December 2026 these opened from the file with the network off and did their main thing: Temple Run 2, Level Devil and Drive Mad on Poki, Paper Minecraft on Scratch, Watris on WASM-4, 2048, Pyodide's Python console, VS Code for the web, tldraw, Excalidraw, Squoosh, Desmos, GeoGebra, the Babylon.js playground, three.js and WebGL demos, Svelte's tutorial with its compiler, OpenStreetMap at one place, a YouTube video, and articles, shops, news and documentation from Wikipedia, GitHub, Stack Overflow, MDN, the BBC and others. "Opened" means that a person or a script looked at the page; no game was played to its end.
+
+These didn't work by themselves:
+
+- Newgrounds shows the archiver a check for robots. Use `--manual` and pass it yourself.
+- js-dos and the Godot editor fetch their engine only after a click. Use `--manual` and start them once.
+- Games against other people, such as Bloxd.io, need their server.
+
 ## Limits
 
 - Anything a server has to do: search, logins, multiplayer, video streams such as YouTube's.

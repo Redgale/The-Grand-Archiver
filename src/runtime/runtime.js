@@ -101,6 +101,8 @@ function GA_archive(index, blobs) {
       if (!m[1]) continue;
       const tag = m[1].toLowerCase(), raw = tag == 'script' || tag == 'style' || tag == 'textarea' || tag == 'title' || tag == 'xmp';
       let attrs = m[2], extra = '', type = '', allow = '';
+      // A page's own policy would block the archive's addresses. The archive has a stricter one, which holds in frames as well.
+      if (tag == 'meta' && /http-equiv\s*=\s*["']?\s*content-security-policy/i.test(attrs)) attrs = attrs.replace(/http-equiv/i, 'data-ga-off');
       if (attrs.trim()) {
         const link = tag == 'link' ? (/\brel\s*=\s*["']?([^"'>]*)/i.exec(attrs)?.[1] || '').toLowerCase() : '';
         const off = !/stylesheet/.test(link) && /^(preconnect|dns-prefetch|prefetch|prerender|preload|modulepreload|manifest)/.test(link);
@@ -110,7 +112,8 @@ function GA_archive(index, blobs) {
           if (n == 'integrity' || n == 'crossorigin' || n == 'nonce' || n == 'csp') return '';
           if (tag == 'link') { if (off && n == 'rel') return 'rel="ga-off"'; if (off || /canonical|alternate|next|prev|author|license/.test(link) && !/stylesheet/.test(link)) return all; }
           if (tag == 'iframe' || tag == 'frame') {
-            if (n == 'sandbox' || n == 'allow') { if (n == 'allow') allow = v; return ''; }
+            if (n == 'sandbox') { extra += ` data-ga-sandbox="${esc(v)}"`; return ''; }
+            if (n == 'allow') { allow = v; return ''; }
             if (n == 'srcdoc') { extra += ` srcdoc="${esc('<script>parent.__GA&&parent.__GA.adopt(window)<\/script>' + A.html(v, base))}"`; return ''; }
             if (n == 'src') {
               const full = join(v, base);
@@ -274,6 +277,9 @@ function GA_install(A, me) {
   const trace = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
   if (trace && trace.get) Object.defineProperty(Error.prototype, 'stack', {...trace, get() { const t = trace.get.call(this); return typeof t == 'string' && t.includes('blob:') ? t.replace(/blob:[^\s:)]*?[0-9a-f-]{36}/g, u => A.back.get(u) || u) : t; }});
 
+  // Whether there is a network makes no difference here, but some pages show nothing without one.
+  if (!live) { acc(Object.getPrototypeOf(G.navigator), 'onLine', () => true); G.addEventListener('offline', e => e.stopImmediatePropagation(), true); }
+
   // ---- messages between windows
   def(G, '__ga_send', (to, data, where, transfer) => {
     let o = where; if (o && typeof o == 'object' && !Array.isArray(o)) { transfer = o.transfer; o = o.targetOrigin; }
@@ -290,8 +296,10 @@ function GA_install(A, me) {
     N.post = G.postMessage;
     def(G, 'postMessage', function postMessage(a, b, c) { return G.__ga_send(G, a, b, c); });
   }
+  // Pages put what they don't trust into a sandboxed frame, and know its messages by their having no origin.
+  if (W) try { const f = G !== G.parent && G.frameElement, t = f && f.getAttribute('data-ga-sandbox'); M.cut = typeof t == 'string' && !/allow-same-origin/i.test(t); } catch {}
   const eventOrigin = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'origin');
-  acc(MessageEvent.prototype, 'origin', function () { const o = eventOrigin.get.call(this); try { const s = this.source; if (s && s.__ga_me) return s.__ga_me.origin; } catch {} return o == 'null' || o == 'file://' ? url.origin : o; });
+  acc(MessageEvent.prototype, 'origin', function () { const o = eventOrigin.get.call(this); try { const s = this.source; if (s && s.__ga_me) return s.__ga_me.cut ? 'null' : s.__ga_me.origin; } catch {} return o == 'null' || o == 'file://' ? url.origin : o; });
 
   // ---- the network
   const nullBody = s => s == 204 || s == 205 || s == 304 || s < 200;
@@ -508,7 +516,7 @@ const done=()=>{removeEventListener('message',h,true);const l=q;q=null;for(const
     if (/^on/.test(n)) return native(A.code(String(value), base()));
     if (n == 'integrity' || n == 'crossorigin' || n == 'nonce') return;
     if (tag == 'iframe' || tag == 'frame') {
-      if (n == 'sandbox') return;
+      if (n == 'sandbox') return void set.call(el, 'data-ga-sandbox', value);
       if (n == 'allow') return native(A.allow(value));
       if (n == 'srcdoc') return native(A.frameBoot.replace('.frame(', '.adopt(') + A.html(value, base()));
       if (n == 'src') {
