@@ -203,6 +203,11 @@ fn emit(what: Contents, set: &Settings, progress: &Shared, path: &str) -> Result
     let Contents { files, kinds, entries, pages, isolated, agent } = what;
     let blobs = pack_all(files);
     let (order, packs) = if set.compress > 0 { squeeze(&blobs, &kinds, if set.compress > 1 { Level::Best } else { Level::Fast }, progress) } else { (Vec::new(), Vec::new()) };
+    // The unpacker has to go along, which for a small archive can cost more than it saves.
+    let wasm = if packs.is_empty() { Vec::new() } else { codec::deflate(UNPACKER_WASM) };
+    let mut plain = 0; for i in &order { plain += blobs[*i].packed.len(); }
+    let mut hard = wasm.len() + 3000; for p in &packs { hard += p.len(); }
+    let (order, packs, wasm) = if !packs.is_empty() && hard >= plain { say(progress, "Too small to gain from that; compressed as usual"); (Vec::new(), Vec::new(), Vec::new()) } else { (order, packs, wasm) };
     let inside: std::collections::HashSet<usize> = order.iter().copied().collect();
     let mut sizes: Vec<J> = Vec::new();
     for b in &blobs { sizes.push(J::Num(if b.deflated { b.raw.len() as f64 } else { -(b.raw.len() as f64) })); }
@@ -231,7 +236,6 @@ fn emit(what: Contents, set: &Settings, progress: &Shared, path: &str) -> Result
     put(&mut w, "<script type=\"application/json\" id=\"ga-index\">".as_bytes());
     put(&mut w, &ascii(&index.text(), true).as_bytes());
     put(&mut w, "</script>\n".as_bytes());
-    let wasm = if packs.is_empty() { Vec::new() } else { codec::deflate(UNPACKER_WASM) };
     let mut parts: Vec<(String, &[u8])> = Vec::new();
     for (i, b) in blobs.iter().enumerate() { if !inside.contains(&i) { parts.push((i.to_string(), if b.deflated { &b.packed } else { &b.raw })); } }
     for (i, p) in packs.iter().enumerate() { parts.push((format!("p{}", i), p)); }
