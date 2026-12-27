@@ -4,10 +4,11 @@ use crate::html;
 use crate::urls;
 use std::collections::{HashMap, HashSet};
 
-const KINDS: [&str; 34] = ["js", "mjs", "css", "wasm", "json", "png", "jpg", "jpeg", "webp", "avif", "gif", "svg", "webm", "ogg", "mp3", "m4a", "wav", "mp4", "opus", "glb", "gltf", "bin", "atlas", "fnt", "ttf", "otf",
-    "woff", "woff2", "data", "unityweb", "ktx2", "basis", "xml", "txt"];
+pub const KINDS: [&str; 71] = ["js", "mjs", "css", "wasm", "json", "png", "jpg", "jpeg", "webp", "avif", "gif", "svg", "webm", "ogg", "mp3", "m4a", "wav", "mp4", "opus", "glb", "gltf", "bin", "atlas", "fnt", "ttf", "otf",
+    "woff", "woff2", "data", "unityweb", "ktx2", "basis", "xml", "txt",
+    "tmx", "tsx", "tmj", "tsj", "ldtk", "bundle", "pck", "pak", "dat", "csv", "yaml", "yml", "ini", "plist", "skel", "ktx", "dds", "hdr", "exr", "obj", "mtl", "fbx", "drc", "ply", "glsl", "vert", "frag", "aac", "flac", "mid", "bmp", "ico", "zip", "swf", "vtt", "lvl", "hash"];
 
-fn asset(s: &str) -> bool {
+pub fn asset(s: &str) -> bool {
     match s.rfind('.') { Some(d) => d > 0 && !s[..d].ends_with('/') && KINDS.contains(&s[d + 1..].to_ascii_lowercase().as_str()), None => false }
 }
 
@@ -34,7 +35,7 @@ pub fn names(b: &[u8]) -> Vec<String> {
 
 /// Addresses for the names in a script. A name's folder isn't known from the script alone, but if one of the names was asked for,
 /// that shows where the others of its kind are.
-pub fn siblings(text: &[u8], url: &str, page: &str, have: &HashMap<String, Vec<String>>) -> Vec<String> {
+pub fn siblings(text: &[u8], url: &str, page: &str, have: &HashMap<String, Vec<String>>, all: Option<&HashMap<String, Vec<String>>>) -> Vec<String> {
     // By the kind, and by whether the name has a folder in it.
     let mut places: HashMap<(String, bool), Vec<String>> = HashMap::new();
     let mut known: Vec<(String, String)> = Vec::new();
@@ -43,7 +44,7 @@ pub fn siblings(text: &[u8], url: &str, page: &str, have: &HashMap<String, Vec<S
     let mut out = Vec::new();
     let module = url.contains(".js") || url.contains(".mjs");
     let mut list = names(text);
-    list.append(&mut built(text, have));
+    list.append(&mut built(text, have, all));
     for n in list {
         if !seen.insert(n.clone()) { continue; }
         // Relative to the script itself, as in import("./chunk.js").
@@ -84,7 +85,7 @@ pub fn siblings(text: &[u8], url: &str, page: &str, have: &HashMap<String, Vec<S
     let own = host(url) == host(page);
     let front = page.split('?').next().unwrap_or("");
     let front = front[..front.rfind('/').map(|i| i + 1).unwrap_or(0)].to_string();
-    let mut left = 40;
+    let mut left = if all.is_some() { 1500 } else { 40 };
     for (kind, bare) in open {
         let folder = bare.contains('/');
         if let Some(l) = places.get(&(kind, folder)) { for p in l { out.push(format!("{}{}", p, bare)); } }
@@ -104,8 +105,7 @@ fn host(url: &str) -> &str { url.split('/').nth(2).unwrap_or("") }
 fn word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'$' }
 
 /// The texts that a script gives to fields and variables, by their names: pic:'blue', sounds=['tick','pop'].
-fn fields(b: &[u8]) -> HashMap<String, Vec<String>> {
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+pub fn fields(b: &[u8], out: &mut HashMap<String, Vec<String>>) {
     let mut i = 1;
     while i < b.len() {
         // Adding to a list: list.push('x')
@@ -144,13 +144,15 @@ fn fields(b: &[u8]) -> HashMap<String, Vec<String>> {
             if !many { break; }
         }
     }
-    out
 }
 
 /// What a part of a sum such as 'snd/pop' + PART + '.mp3' may be.
 fn values(part: &str, fields: &HashMap<String, Vec<String>>) -> Vec<String> {
     let b = part.as_bytes();
     let mut out: Vec<String> = Vec::new();
+    let whole = part;
+    let part = if part.contains("padStart") { "" } else { part };
+    let b = part.as_bytes();
     // One of some texts: (big ? 'boom' : 'pop')
     let mut i = 0;
     while i < b.len() {
@@ -172,18 +174,53 @@ fn values(part: &str, fields: &HashMap<String, Vec<String>>) -> Vec<String> {
     // The same as what a function is given: choose(list)
     if let Some(i) = part.find('(') { for t in part[i..].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) { if t.len() > 1 { if let Some(l) = fields.get(t) { return l.clone(); } } } }
     // Otherwise a number, with the highest often in sight: Math.floor(Math.random()*7+1)
+    let part = whole;
     let mut most = 0;
     if let Some(i) = part.rfind('*') { let d: String = part[i + 1..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect(); most = d.parse::<u32>().unwrap_or(0); }
     if most == 0 || most > 60 { most = 8; }
-    for n in 0..most + 1 { out.push(n.to_string()); }
+    // Filled up with zeros: String(n).padStart(3, '0')
+    let mut wide = 0;
+    for f in ["padStart(", "padZero(", "pad("] { if let Some(i) = part.find(f) { let d: String = part[i + f.len()..].chars().skip_while(|c| !c.is_ascii_digit() && *c != ')').take_while(|c| c.is_ascii_digit()).collect(); wide = d.parse::<usize>().unwrap_or(0).min(6); break; } }
+    for n in 0..most + 1 { out.push(format!("{:0w$}", n, w = wide)); }
+    out
+}
+
+/// Adds `map${n}.json` to a script a second time as 'map'+(n)+'.json'.
+fn unfold(b: &[u8]) -> Vec<u8> {
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'`' { i += 1; continue; }
+        let mut k = i + 1; let mut sum: Vec<u8> = vec![b'\n', b'\'']; let mut parts = 0; let mut good = false;
+        while k < b.len() && k - i < 300 {
+            if b[k] == b'`' { good = parts > 0; break; }
+            if b[k] == b'$' && k + 1 < b.len() && b[k + 1] == b'{' {
+                let from = k + 2; let mut depth = 1; k = from;
+                while k < b.len() && k - from < 120 { if b[k] == b'{' { depth += 1; } if b[k] == b'}' { depth -= 1; if depth == 0 { break; } } k += 1; }
+                if depth != 0 || k >= b.len() { break; }
+                sum.extend_from_slice(b"'+("); sum.extend_from_slice(&b[from..k]); sum.extend_from_slice(b")+'");
+                parts += 1; k += 1; continue;
+            }
+            if b[k] < b' ' || b[k] == b'\'' { break; }
+            sum.push(b[k]); k += 1;
+        }
+        if good { sum.extend_from_slice(b"';\n"); out.extend_from_slice(&sum); i = k + 1; } else { i += 1; }
+    }
     out
 }
 
 /// Names that a script puts together: 'snd/pop' + n + '.mp3', or 'img/' + milk.pic + '.png'.
-fn built(b: &[u8], have: &HashMap<String, Vec<String>>) -> Vec<String> {
+///
+/// With `all`, the fields of every script and list of the site count, not just those of this one.
+fn built(b: &[u8], have: &HashMap<String, Vec<String>>, all: Option<&HashMap<String, Vec<String>>>) -> Vec<String> {
+    let text = unfold(b);
+    let b = &text[..];
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let fields = fields(b);
+    let mut own: HashMap<String, Vec<String>> = HashMap::new();
+    fields(b, &mut own);
+    if let Some(all) = all { for (k, l) in all { if !own.contains_key(k) { own.insert(k.clone(), l.clone()); } } }
+    let fields = own;
     let mut i = 1;
     while i < b.len() && out.len() < 2000 {
         // The end first: a text that is just an ending, or has one, with a plus before it.
@@ -257,8 +294,10 @@ fn built(b: &[u8], have: &HashMap<String, Vec<String>>) -> Vec<String> {
     keys.sort();
     for k in keys {
         let l = &fields[k];
-        let mut hits = 0; let mut endings: Vec<String> = Vec::new();
-        for w in l { if let Some(e) = stems.get(w) { hits += 1; for x in e { if !endings.contains(x) { endings.push(x.clone()); } } } }
+        let mut hits = 0; let mut endings: Vec<String> = Vec::new(); let mut dirs: HashSet<String> = HashSet::new();
+        for w in l { if let Some(e) = stems.get(w) { hits += 1; for x in e { if let Some(us) = have.get(&format!("{}{}", w, x)) { for u in us { dirs.insert(u[..u.split('?').next().unwrap_or("").rfind('/').unwrap_or(0)].to_string()); } } } for x in e { if !endings.contains(x) { endings.push(x.clone()); } } } }
+        // With a folder for each file, one doesn't show where another is.
+        if dirs.len() > 3 && dirs.len() * 2 > hits { continue; }
         if hits == 0 || (hits == 1 && l.len() > 60) || endings.len() > 3 { continue; }
         for w in l { for e in &endings { let n = format!("{}{}", w, e); if out.len() < 3000 && seen.insert(n.clone()) { out.push(n); } } }
     }

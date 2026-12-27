@@ -1,6 +1,7 @@
 //! Visits pages in a real browser and keeps everything that they load.
 
 use crate::browser::{Browser, Event};
+use crate::deep;
 use crate::codec;
 use crate::html;
 use crate::json::{self, J};
@@ -8,7 +9,7 @@ use crate::scrape;
 use crate::skip;
 use crate::urls::{self, Scope};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ pub struct Settings {
     pub wait: u64,          // the most seconds to wait for a page to settle
     pub manual: bool,       // show the browser, and record until the user says stop
     pub play: bool,         // click a game or a player once, so that it loads the rest
+    pub deep: bool,         // look for every file that the site could load, not only for those it did
     pub snapshot: bool,     // keep the page as it looks, without its scripts
     pub minify: bool,
     pub threads: String,    // fake SharedArrayBuffer: auto, on or off
@@ -43,7 +45,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(url: &str) -> Settings {
-        Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, snapshot: false, minify: true,
+        Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, deep: false, snapshot: false, minify: true,
             threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), form: 0, spill: String::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
     }
 }
@@ -122,6 +124,8 @@ fn noise(url: &str, kind: &str) -> bool { kind == "Ping" || kind == "Preflight" 
 /// Runs in every frame, and notices whether the page around it talks to it.
 const TOLD: &str = "globalThis.GA_TOLD=[];addEventListener('message',e=>{if(self===top?e.source===self||!e.source:e.source!==top)return;if(GA_TOLD.length<600&&!e.ports.length)try{const t=JSON.stringify(e.data);if(t&&t.length<100000)GA_TOLD.push([performance.timeOrigin+performance.now(),self===top?e.origin:origin,t])}catch{}},true)";
 const GAME: &str = include_str!("game.js");
+const ASK: &str = include_str!("ask.js");
+const MEMORY: &str = include_str!("memory.js");
 
 const SHORT: Duration = Duration::from_secs(15);
 
@@ -178,6 +182,13 @@ struct Worker {
     whole: Vec<String>,       // to be fetched again, since the browser didn't keep all of it
     tried: HashSet<String>,
     guessed: HashSet<String>,
+    hints: Vec<(String, String)>, // names out of the memory of programs, each with the document it was in
+    slow: u64,                    // seconds to wait, once a server has had too much
+    again: Vec<String>,
+    sure: HashSet<String>,                 // guesses that are made in any case
+    luck: HashMap<String, (usize, usize)>, // folders, with the guesses that were right, and those that were wrong since the last one
+    open: HashMap<(String, String), bool>, // folders, and whether their server has an answer for any name
+    tired: usize,
     session: String,          // the page's own session
     aside: Option<(String, String)>, // the session and the frame of an empty tab
     aside_target: String,
@@ -193,6 +204,16 @@ struct Worker {
 
 pub fn key(method: &str, url: &str, post: &str) -> String {
     if post.is_empty() { format!("{} {}", method, url) } else { format!("{} {} {:016x}", method, url, codec::hash(post.as_bytes())) }
+}
+
+fn key_of(url: &str) -> String { key("GET", url, "") }
+
+/// Texts in a script with a place for something else in them, such as map%03d.json.
+fn patterns(b: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in deep::strings(b) { if (n.contains('%') || n.contains('{')) && !n.contains('$') && !n.contains(' ') && deep::filled(&n).len() > 1 { out.push(n); } }
+    out.truncate(300);
+    out
 }
 
 fn headers(j: &J) -> Vec<(String, String)> {
@@ -212,7 +233,7 @@ pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
     let mut w = Worker {
         b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new(), game: J::Null, outside: HashMap::new(), off: Vec::new(), only: J::Null },
-        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), session: String::new(), aside: None, aside_target: String::new(), sessions: Vec::new(),
+        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), hints: Vec::new(), slow: 0, again: Vec::new(), open: HashMap::new(), luck: HashMap::new(), sure: HashSet::new(), tired: 0, session: String::new(), aside: None, aside_target: String::new(), sessions: Vec::new(),
         frame: String::new(), loaded: false, quiet: Instant::now(), asked: HashMap::new(), above: HashMap::new(), homes: HashMap::new(), visited: Vec::new(),
     };
     let result = w.crawl(&start);
@@ -503,6 +524,7 @@ impl Worker {
             }
         }
         if self.set.snapshot { self.freeze(&s, &here)?; }
+        else if self.set.deep { wanted.append(&mut self.ask_all()?); }
         self.complete(wanted)?;
         // The address that the server answered for. Scripts may have changed the one that shows since.
         let mut shown: Vec<String> = std::mem::take(&mut self.visited);
@@ -657,8 +679,11 @@ impl Worker {
         let mut sheet = 0;
         // Files that only a script names. Not having them is no failure, as they may not exist.
         let mut maybe: Vec<String> = Vec::new();
-        let mut room = 1500usize;
-        for round in 0..6 {
+        let deep = self.set.deep && !self.set.snapshot;
+        let mut room = if deep { 15000usize } else { 1500 };
+        let mut series: HashMap<(String, usize, String), deep::Series> = HashMap::new();
+        let before = self.cap.res.len();
+        for round in 0..if deep { 14 } else { 6 } {
             let from = sheet;
             while sheet < self.cap.res.len() {
                 let r = &self.cap.res[sheet];
@@ -683,10 +708,26 @@ impl Worker {
             if !self.set.snapshot {
                 let mut have: HashMap<String, Vec<String>> = HashMap::new();
                 for r in &self.cap.res { if r.method == "GET" && r.status < 400 { let path = r.url.split('?').next().unwrap_or(""); have.entry(path.rsplit('/').next().unwrap_or("").to_string()).or_insert(Vec::new()).push(r.url.clone()); } }
-                let page = self.cap.pages.first().map(|p| p.url.clone()).unwrap_or_else(|| self.set.url.clone());
-                for r in &self.cap.res[from..] {
+                let first = self.cap.pages.first().map(|p| p.url.clone()).unwrap_or_else(|| self.set.url.clone());
+                // A frame's scripts name files from where the frame's document is.
+                let mut docs: HashMap<String, String> = HashMap::new();
+                for r in &self.cap.res { if r.kind == "Document" && r.status < 400 && r.redirect.is_empty() && !crate::bundle::tracks(&r.url) { if let Some(u) = urls::parse(&r.url) { docs.entry(u.host).or_insert(r.url.clone()); } } }
+                let home = |u: &str| -> String { urls::parse(u).and_then(|u| docs.get(&u.host).cloned()).unwrap_or(first.clone()) };
+                let mut all: HashMap<String, Vec<String>> = HashMap::new();
+                if deep {
+                    for r in &self.cap.res[from..] {
+                        if self.cap.outside.contains_key(&r.url) || r.status >= 400 || crate::bundle::tracks(&r.url) || opaque(&r.url, &r.kind, &r.mime) || !(r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("json") || r.url.contains(".json") || r.kind == "Document") { continue; }
+                        maybe.append(&mut scrape::siblings(&r.body, &r.url, &home(&r.url), &have, None));
+                    }
+                    for u in &maybe { self.sure.insert(u.clone()); }
+                    maybe.append(&mut self.search(from, round, &have, &mut all));
+                }
+                // What was found since may show where the names of earlier scripts are.
+                let start = if deep && round < 4 { 0 } else { from };
+                for r in &self.cap.res[start..] {
                     if self.cap.outside.contains_key(&r.url) || r.status >= 400 || crate::bundle::tracks(&r.url) || !(r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("json") || r.url.contains(".json") || r.kind == "Document") { continue; }
-                    maybe.append(&mut scrape::siblings(&r.body, &r.url, &page, &have));
+                    if deep && opaque(&r.url, &r.kind, &r.mime) { continue; }
+                    maybe.append(&mut scrape::siblings(&r.body, &r.url, &home(&r.url), &have, if deep { Some(&all) } else { None }));
                     maybe.append(&mut scrape::sounds(&r.body, &have));
                 }
             }
@@ -704,7 +745,11 @@ impl Worker {
                 if self.passes(kind, &u) { continue; }
                 if room > 0 && !self.index.contains(&key("GET", &u, "")) && self.tried.insert(u.clone()) { self.guessed.insert(u.clone()); list.push(u); room -= 1; }
             }
-            if list.is_empty() { return Ok(()); }
+            if list.is_empty() {
+                if deep && self.count(&mut series, &mut room)? { continue; }
+                if deep { say(&self.progress, &format!("Looked for everything: {} files more than the page loaded", self.cap.res.len() - before)); }
+                return Ok(());
+            }
             say(&self.progress, &format!("Fetching {} more file{}{}", list.len(), if list.len() == 1 { "" } else { "s" }, if round > 0 { " that those need" } else { "" }));
             let (huge, list): (Vec<String>, Vec<String>) = list.into_iter().partition(|u| !self.set.spill.is_empty() && self.lengths.get(u).copied().unwrap_or(0) > HUGE);
             for u in huge {
@@ -712,12 +757,222 @@ impl Worker {
                 say(&self.progress, &format!("Fetching {} ({:.0} MB)", u, self.lengths.get(&u).copied().unwrap_or(0) as f64 / 1048576.0));
                 if let Err(e) = self.stream(&u) { if self.cancelled() || e.contains("write") { return Err(e); } say(&self.progress, &format!("Couldn't fetch {}: {}", u, e)); self.cap.missed.push(u); }
             }
-            for group in list.chunks(12) {
+            for group in list.chunks(if deep { 32 } else { 12 }) {
                 if self.cancelled() { return Err("cancelled".to_string()); }
-                self.fetch(group)?;
+                if deep { self.careful(group, false)?; } else { self.fetch(group)?; }
             }
         }
         Ok(())
+    }
+
+    /// Has engines load what they know of, and reads the memory of compiled programs, in every frame.
+    fn ask_all(&mut self) -> Result<Vec<String>, String> {
+        say(&self.progress, "Looking for everything else that the site can load");
+        let mut urls: Vec<String> = Vec::new();
+        let mut sessions: Vec<(String, String)> = Vec::new();
+        for x in &self.sessions { if !sessions.iter().any(|y| y.0 == x.0) { sessions.push(x.clone()); } }
+        let kinds = scrape::KINDS.join("|");
+        for (s, kind) in &sessions {
+            if !matches!(kind.as_str(), "page" | "iframe" | "worker") { continue; }
+            if self.cancelled() { return Err("cancelled".to_string()); }
+            // The browser lists what is there to run code in: the session's document and the frames in it.
+            if self.b.call(s, "Runtime.enable", none(), SHORT).is_err() { continue; }
+            let mut places: Vec<(String, J)> = Vec::new();
+            for e in &self.b.events { if e.method == "Runtime.executionContextCreated" && e.session == *s && (kind == "worker" || e.params.at("context.auxData.isDefault").bool()) { let f = e.params.at("context.auxData.frameId").str().to_string(); places.retain(|p| p.0 != f); places.push((f, e.params.at("context.id").clone())); } }
+            let _ = self.b.call(s, "Runtime.disable", none(), SHORT);
+            for (_, id) in places {
+                let at = match self.b.call(s, "Runtime.evaluate", json::obj(vec![("expression", json::s("location.href")), ("contextId", id.clone()), ("returnByValue", J::Bool(true))]), SHORT) { Ok(r) => r.at("result.value").str().to_string(), Err(_) => continue };
+                if !at.starts_with("http") || crate::bundle::tracks(&at) { continue; }
+                let proto = self.b.call(s, "Runtime.evaluate", json::obj(vec![("expression", json::s("WebAssembly.Memory.prototype")), ("contextId", id.clone())]), SHORT).map(|r| r.at("result.objectId").clone()).unwrap_or(J::Null);
+                if !proto.is_null() {
+                    let list = self.b.call(s, "Runtime.queryObjects", json::obj(vec![("prototypeObjectId", proto)]), Duration::from_secs(30)).map(|r| r.at("objects.objectId").clone()).unwrap_or(J::Null);
+                    if !list.is_null() {
+                        let r = self.b.call(s, "Runtime.callFunctionOn", json::obj(vec![("objectId", list), ("functionDeclaration", json::s(MEMORY)), ("arguments", J::Arr(vec![json::obj(vec![("value", json::s(&kinds))])])), ("returnByValue", J::Bool(true))]), Duration::from_secs(60));
+                        if let Ok(r) = r { for n in json::parse(r.at("result.value").str().as_bytes()).unwrap_or(J::Null).arr() { self.hints.push((n.str().to_string(), at.clone())); } }
+                    }
+                }
+                if kind == "worker" { continue; }
+                let r = self.b.call(s, "Runtime.evaluate", json::obj(vec![("expression", json::s(ASK)), ("contextId", id), ("awaitPromise", J::Bool(true)), ("returnByValue", J::Bool(true)), ("userGesture", J::Bool(true))]), Duration::from_secs(75));
+                if let Ok(r) = r {
+                    let j = json::parse(r.at("result.value").str().as_bytes()).unwrap_or(J::Null);
+                    let did: Vec<String> = j.get("did").arr().iter().map(|d| d.str().to_string()).collect();
+                    if !did.is_empty() { say(&self.progress, &format!("Asked {} for its files", did.join(", "))); }
+                    for u in j.get("urls").arr() { let u = u.str().to_string(); self.guessed.insert(u.clone()); urls.push(u); }
+                }
+            }
+        }
+        if !self.hints.is_empty() { say(&self.progress, &format!("Found {} names in the memory of programs", self.hints.len())); }
+        let most = Duration::from_secs(self.set.wait.max(10));
+        self.settle(1500, most)?;
+        Ok(urls)
+    }
+
+    /// Addresses from everything that was saved since `from`, and the fields of all scripts and lists.
+    fn search(&mut self, from: usize, round: usize, have: &HashMap<String, Vec<String>>, all: &mut HashMap<String, Vec<String>>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut kin: Vec<String> = Vec::new();
+        let mut shown: HashSet<String> = self.cap.res.iter().map(|r| deep::picture(&r.url)).collect();
+        let known: Vec<String> = self.cap.res.iter().filter(|r| r.status < 400 && r.method == "GET").map(|r| r.url.clone()).collect();
+        let mut names: Vec<(String, String)> = std::mem::take(&mut self.hints);
+        for (k, r) in self.cap.res.iter().enumerate() {
+            if r.status >= 400 || self.cap.outside.contains_key(&r.url) || crate::bundle::tracks(&r.url) { continue; }
+            let new = k >= from;
+            if deep::binary(&r.url, &r.mime) {
+                if !new { continue; }
+                let mut found: Vec<String> = Vec::new();
+                if r.disk.is_empty() { found = deep::strings(&r.body); }
+                else if let Ok(mut f) = std::fs::File::open(&r.disk) {
+                    let mut part = vec![0u8; 1 << 24];
+                    loop { let n = match f.read(&mut part) { Ok(n) => n, Err(_) => 0 }; if n == 0 || found.len() > 50000 { break; } found.append(&mut deep::strings(&part[..n])); }
+                }
+                out.append(&mut deep::unity(&r.url, &r.body, &known));
+                for n in found { names.push((n, r.url.clone())); }
+                continue;
+            }
+            if opaque(&r.url, &r.kind, &r.mime) && !matches!(r.url.split('?').next().unwrap_or("").rsplit('.').next().unwrap_or(""), "atlas" | "fnt" | "tmx" | "tsx" | "tmj" | "tsj" | "ldtk" | "obj" | "mtl" | "gltf" | "plist" | "csv" | "yaml" | "yml" | "ini" | "hash") { continue; }
+            let script = r.kind == "Script" || r.mime.contains("javascript");
+            if script || r.mime.contains("json") || r.kind == "Document" { scrape::fields(&r.body, all); }
+            // Other names now have a place that they hadn't.
+            if new || round < 4 { kin.append(&mut deep::kin(&r.body, have)); }
+            if !new { continue; }
+            for u in deep::addresses(&r.body) { let p = deep::picture(&u); if p.is_empty() || shown.insert(p) { out.push(u); } }
+            out.append(&mut deep::unity(&r.url, &r.body, &known));
+            if !script && r.kind != "Document" && r.kind != "Stylesheet" && r.mime != "text/css" { out.append(&mut deep::beside(&r.body, &r.url)); }
+            if script { for n in patterns(&r.body) { names.push((n, r.url.clone())); } }
+            if r.kind == "Document" && r.redirect.is_empty() && round == 0 { out.append(&mut deep::lists(&r.url)); }
+        }
+        // Names from programs, sorted by the document or file they were in.
+        let mut by: HashMap<String, Vec<String>> = HashMap::new();
+        for (n, at) in names {
+            for n in deep::filled(&n) {
+                if n.starts_with("http") { if self.cap.res.iter().any(|r| r.url.split('/').nth(2) == n.split('/').nth(2)) { out.push(n); } continue; }
+                let n = match n.rfind("://") { Some(i) => n[i + 3..].to_string(), None => n };
+                let n = n.trim_start_matches("./").trim_start_matches('/').to_string();
+                if n.contains(':') || n.contains("..") || n.len() < 5 { continue; }
+                by.entry(at.clone()).or_insert(Vec::new()).push(n);
+            }
+        }
+        for (at, list) in by {
+            let mut page = at.clone();
+            if let Some(u) = urls::parse(&at) { for r in &self.cap.res { if r.kind == "Document" && r.status < 400 { if let Some(d) = urls::parse(&r.url) { if d.host == u.host { page = r.url.clone(); break; } } } } }
+            let mut text = String::new();
+            for n in &list { text.push('"'); text.push_str(n); text.push_str("\"\n"); }
+            out.append(&mut scrape::siblings(text.as_bytes(), &page, &page, have, Some(&HashMap::new())));
+            for n in list.iter().take(2000) { if let Some(u) = urls::join(&page, &n.replace(' ', "%20")) { out.push(u); } }
+        }
+        // The least certain come last.
+        out.append(&mut kin);
+        out.retain(|u| !crate::bundle::tracks(u) && !self.cap.outside.contains_key(u));
+        out
+    }
+
+    /// Fetches guesses, but not from folders whose server has an answer for any name.
+    fn careful(&mut self, group: &[String], counted: bool) -> Result<(), String> {
+        let place = |u: &str| -> (String, String) { let p = u.split('?').next().unwrap_or(""); let d = p.rfind('/').unwrap_or(0) + 1; (p[..d].to_string(), p[d..].rfind('.').map(|i| p[d + i..].to_string()).unwrap_or_default()) };
+        let shut: Vec<String> = self.open.iter().filter(|(_, v)| **v).map(|(k, _)| k.0.clone()).collect();
+        let list: Vec<String> = group.iter().filter(|u| {
+            if !self.guessed.contains(*u) || self.sure.contains(*u) { return true; }
+            // Where guesses keep being wrong, the names are of something else.
+            let unlucky = !counted && match self.luck.get(&place(u).0) { Some((good, wrong)) => *wrong > 50 + good * 2, None => false };
+            !unlucky && !shut.iter().any(|d| u.starts_with(d.as_str()))
+        }).cloned().collect();
+        if list.is_empty() { return Ok(()); }
+        self.fetch(&list)?;
+        for u in &list { if self.guessed.contains(u) { let hit = self.index.contains(&key_of(u)); let l = self.luck.entry(place(u).0).or_insert((0, 0)); if hit { l.0 += 1; l.1 = 0; } else if !counted && !self.sure.contains(u) { l.1 += 1; } } }
+        let mut news: Vec<((String, String), String)> = Vec::new();
+        for u in &list {
+            let at = place(u);
+            if !self.guessed.contains(u) || !self.index.contains(&key_of(u)) || self.open.contains_key(&at) || news.iter().any(|n| n.0 == at) { continue; }
+            let silly = format!("{}ga-no-such-file-7f3a{}", at.0, at.1);
+            self.guessed.insert(silly.clone());
+            news.push((at, silly));
+        }
+        if news.is_empty() { return Ok(()); }
+        let all: Vec<String> = news.iter().map(|n| n.1.clone()).collect();
+        self.fetch(&all)?;
+        for (at, silly) in news {
+            let yes = self.index.contains(&key_of(&silly));
+            if yes {
+                let guessed = &self.guessed; let dir = at.0.clone();
+                self.cap.res.retain(|r| !(guessed.contains(&r.url) && r.url.starts_with(dir.as_str())));
+                for u in &list { if u.starts_with(dir.as_str()) { self.index.remove(&key_of(u)); } }
+            }
+            self.open.insert(at, yes);
+        }
+        Ok(())
+    }
+
+    /// Counts on from numbered files until there are no more. Says whether that found any.
+    fn count(&mut self, series: &mut HashMap<(String, usize, String), deep::Series>, room: &mut usize) -> Result<bool, String> {
+        let mut hits = 0usize; let mut told = false;
+        for r in &self.cap.res {
+            if r.method != "GET" || r.status >= 400 || r.kind == "Document" || r.mime == "text/html" || self.cap.outside.contains_key(&r.url) || crate::bundle::tracks(&r.url) { continue; }
+            for (head, digits, tail) in deep::numbers(&r.url) {
+                let n = digits.parse::<u32>().unwrap_or(0);
+                // 007 has a fixed width, and 7 has none; 100 may be either.
+                let width = if digits.starts_with('0') && digits.len() > 1 { digits.len() } else { 0 };
+                let mut key = (head.clone(), width, tail.clone());
+                if width == 0 && digits.len() > 1 { let wide = (head.clone(), digits.len(), tail.clone()); if series.contains_key(&wide) { key = wide; } }
+                let s = series.entry(key).or_insert(deep::Series { head, width, tail, have: Vec::new(), next: 0, down: -1, step: 3, missed: 0, proven: false });
+                if !s.have.contains(&n) { s.have.push(n); if n >= s.next { s.next = n + 1; s.missed = 0; } }
+            }
+        }
+        loop {
+            if self.cancelled() { return Err("cancelled".to_string()); }
+            let mut list: Vec<String> = Vec::new();
+            let mut asked: Vec<((String, usize, String), Vec<u32>)> = Vec::new();
+            for (key, s) in series.iter_mut() {
+                // A single high number is more likely a size or an id.
+                if s.have.len() < 2 && s.width == 0 && s.have.iter().any(|n| *n > 40) { continue; }
+                let mut ask: Vec<u32> = Vec::new();
+                // One alone has to show first that it has neighbours.
+                if s.have.len() == 1 && s.width == 0 && s.have[0] > 1 && s.down < 0 { let n = s.have[0]; s.down = -2; if s.missed == 0 { s.missed = 5; for k in [n - 1, 1] { if k != n { ask.push(k); } } } }
+                else if s.down < 0 && s.have.len() > (if s.down == -2 { 1 } else { 0 }) {
+                    // First the gaps and what is below.
+                    let top = s.next;
+                    s.down = 0;
+                    for n in 0..top.min(400) { if !s.have.contains(&n) { ask.push(n); } }
+                    if ask.len() > 60 && s.have.len() * 4 < ask.len() { ask.clear(); }
+                }
+                if s.missed < 8 { for n in s.next..s.next + s.step { ask.push(n); } s.next += s.step; }
+                ask.retain(|n| { let u = s.name(*n); !self.index.contains(&key_of(&u)) && !self.tried.contains(&u) });
+                if ask.is_empty() { continue; }
+                for n in &ask { list.push(s.name(*n)); }
+                asked.push((key.clone(), ask));
+            }
+            if list.is_empty() || *room == 0 { break; }
+            list.truncate(*room); *room -= list.len();
+            if !told { told = true; say(&self.progress, &format!("Counting on from {} numbered files", asked.len())); }
+            list.retain(|u| !self.passes(skip::by_name(u), u));
+            for u in &list { self.tried.insert(u.clone()); self.guessed.insert(u.clone()); }
+            for group in list.chunks(32) { if self.cancelled() { return Err("cancelled".to_string()); } self.careful(group, true)?; }
+            for (key, ask) in asked {
+                let s = match series.get_mut(&key) { Some(s) => s, None => continue };
+                let mut got = 0;
+                for n in &ask {
+                    if self.index.contains(&key_of(&s.name(*n))) { got += 1; s.have.push(*n); s.missed = 0; } else if s.have.iter().all(|h| h < n) { s.missed += 1; }
+                }
+                // Some servers have an answer for any number.
+                if s.have.len() > 24 && got == ask.len() && !s.proven {
+                    s.proven = true;
+                    let silly = s.name(9_876_543);
+                    self.guessed.insert(silly.clone());
+                    self.fetch(&[silly.clone()])?;
+                    if self.index.contains(&key_of(&silly)) {
+                        let mut wrong: HashSet<String> = s.have.iter().map(|n| s.name(*n)).collect();
+                        wrong.insert(silly);
+                        let guessed = &self.guessed;
+                        self.cap.res.retain(|r| !(wrong.contains(&r.url) && guessed.contains(&r.url)));
+                        s.missed = 1000; hits = hits.saturating_sub(s.have.len()); got = 0;
+                    }
+                }
+                if s.have.len() > 5000 { s.missed = 1000; }
+                hits += got;
+                if got > 0 { s.step = (s.step * 2).min(96); } else { s.step = 3; }
+            }
+        }
+        if hits > 0 { say(&self.progress, &format!("Found {} more by counting", hits)); }
+        Ok(hits > 0)
     }
 
     /// Whether a file that wasn't loaded yet doesn't have to be. Whoever chooses from the list wants to see it there.
@@ -825,7 +1080,7 @@ impl Worker {
         }
         // The browser answers once it has all of a file, so large ones get time for a slow connection.
         let mut large = 0; for u in group { large += self.lengths.get(u).copied().unwrap_or(0); }
-        let mut end = Instant::now() + Duration::from_secs(60 + (large / 500_000).min(7200));
+        let mut end = Instant::now() + Duration::from_secs(if group.iter().all(|u| self.guessed.contains(u)) { 25 } else { 60 } + (large / 500_000).min(7200));
         while !asked.is_empty() && Instant::now() < end && !self.cancelled() {
             let mut k = 0;
             while k < asked.len() {
@@ -840,6 +1095,8 @@ impl Worker {
                 };
                 let status = r.get("httpStatusCode").int() as usize;
                 let stream = r.get("stream").str().to_string();
+                // A server that has had too much gets a rest, and is asked again.
+                if (status == 429 || status == 503) && self.tired < 40 { self.tired += 1; self.again.push(url.clone()); if !stream.is_empty() { let _ = self.b.post(&s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?; } continue; }
                 if !r.get("success").bool() || stream.is_empty() || status >= 400 {
                     if !stream.is_empty() { let _ = self.b.post(&s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?; }
                     if !self.guessed.contains(&url) { self.cap.missed.push(url); }
@@ -872,14 +1129,23 @@ impl Worker {
                 let _ = self.b.post(&s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?;
                 if !good { self.cap.missed.push(url); continue; }
                 // Many servers answer with their front page for what they don't have.
-                if mime == "text/html" && self.guessed.contains(&url) { continue; }
+                if self.guessed.contains(&url) && (mime == "text/html" || (body.is_empty() && disk.is_none())) { continue; }
                 let kind = if mime == "text/css" { "Stylesheet" } else { "Other" };
                 let (disk, size) = match disk { Some((p, _, n)) => (p, n), None => (String::new(), 0) };
                 self.keep(Res { url, method: "GET".to_string(), post: String::new(), kind: kind.to_string(), status: 200, mime, headers: h, redirect: String::new(), disk, size, body });
             }
             self.b.pump(Duration::from_millis(50))?;
         }
-        for (_, u, _) in asked { self.cap.missed.push(u); }
+        for (_, u, _) in asked { if !self.guessed.contains(&u) { self.cap.missed.push(u); } }
+        if !self.again.is_empty() && !self.cancelled() {
+            let list = std::mem::take(&mut self.again);
+            self.slow = (self.slow * 2).clamp(2, 30);
+            say(&self.progress, &format!("The server wants a pause: {} seconds", self.slow));
+            let begin = Instant::now();
+            while begin.elapsed().as_secs() < self.slow && !self.cancelled() { self.b.pump(Duration::from_millis(100))?; }
+            return self.fetch(&list);
+        }
+        self.slow = 0;
         Ok(())
     }
 }

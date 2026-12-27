@@ -181,6 +181,7 @@ fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
     set.max_pages = j.get("pages").int().clamp(1, 100000) as usize;
     set.wait = j.get("wait").int().clamp(3, 600) as u64;
     set.snapshot = j.get("snapshot").bool();
+    set.deep = j.get("deep").bool();
     set.keep_links = j.get("links").bool();
     set.live = j.get("live").bool();
     set.minify = j.get("minify").bool();

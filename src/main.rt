@@ -6,6 +6,7 @@ mod bundle;
 mod capture;
 mod choose;
 mod codec;
+mod deep;
 mod gui;
 mod html;
 mod js;
@@ -43,6 +44,8 @@ const HELP: &str = "The Grand Archiver
   --snapshot           keep how the page looks, without its scripts
   --threads MODE       fake threads for sites that need SharedArrayBuffer: auto (default), on, off
   --live               let the archive use the network for what it doesn't have
+  --everything         look for every file the site could load, not only what it did: counts numbered files on, reads lists and
+                       compiled programs, and has game engines load all they know; takes longer and asks the server for more
   --links              links that lead out of the archive keep working
   --skip KINDS         leave out files, as in images,fonts: images, video, audio, fonts, styles, text
                        (text is JSON, XML, plain text and subtitles; the page's own words always stay)
@@ -143,6 +146,7 @@ fn command(args: &[String]) -> Result<(), String> {
             "--no-play" => set.play = false,
             "--snapshot" => set.snapshot = true,
             "--live" => set.live = true,
+            "--everything" => set.deep = true,
             "--links" => set.keep_links = true,
             "--no-minify" => set.minify = false,
             _ if a.starts_with('-') => return Err(format!("unknown option {}", a)),

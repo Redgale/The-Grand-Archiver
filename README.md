@@ -42,6 +42,17 @@ Keep the two together when you move them, and keep the folder's name. The files 
 
 An existing folder is only ever replaced if it belongs to an archive, by `--folder` with the same name. Otherwise a folder that isn't empty is left alone.
 
+### Looking for everything
+
+A server only sends what it is asked for by name, and has no list to give. So normally an archive has what the site loaded while it was recorded, and what its scripts and pages name. **Look for everything** in the app, or `--everything`, goes further to find what would only load later, such as other levels, scenes, sounds or pages of a gallery:
+
+- **It counts on.** From `level3.json`, `area_007.png` or `world2/stage5.json` it tries the numbers around it until there are no more.
+- **It reads lists**: JSON, atlases, maps, models, Unity's Addressables catalogue, lists for offline use, and the words in a script that it makes names from, also if they are in another file.
+- **It reads compiled programs**: names in WebAssembly, in packs of data, and in the memory of the running game, where they are readable even if the files came compressed.
+- **It has the site load the rest itself**, for Cocos Creator, Phaser, PlayCanvas, Pixi, RPG Maker, Howler, webpack and Next.js.
+
+It takes longer, asks the server for more, and can make the archive much larger. When a server says it has had too much, the archiver pauses. It can't find what a server makes up on the spot, only gives to those who are signed in or have finished the level before, or keeps under random names that no file mentions. For those, choose **You** and play that far.
+
 ### Choosing the files
 
 Tick **Let me choose the files**, and once the site has loaded, the app lists everything that was found, with a tick, a preview, the kind and the size of each. The kinds at the top tick or untick all of theirs, shift and a click does a range, and the search narrows the list. What you chose to leave out starts unticked, so you can leave out all images and tick the two you want.
@@ -124,6 +135,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     node basic.mjs      # 49 checks, live page against archive
     node game.mjs       # only the game, choosing files
     node folder.mjs     # an HTML file with a folder, only the files; HUGE=3 adds a file of 3 GB
+    node everything.mjs # --everything, with files hidden in many ways
     node names.mjs      # files whose names a script puts together
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
@@ -143,6 +155,7 @@ These need a Chromium from Playwright. `modes.mjs` also tests Firefox if Playwri
 | --- | --- |
 | `src/capture.rt` | drives the browser and records |
 | `src/scrape.rt` | finds files that others name |
+| `src/deep.rt`, `src/ask.js`, `src/memory.js` | look for everything |
 | `src/js.rt`, `src/html.rt` | rewrite and minify |
 | `src/skip.rt` | leaves out kinds of files, with stand-ins |
 | `src/choose.rt`, `src/game.js` | the list of files, and finding a page's game |

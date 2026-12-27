@@ -43,7 +43,8 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 <label><input type="radio" name="scope" value="host"><b>This host</b><span>Every page it links</span></label>
 <label><input type="radio" name="scope" value="site"><b>Whole site</b><span>With subdomains</span></label>
 <label id="one"><input type="radio" name="scope" value="game"><b>Only the game</b><span>The game's frame filling the window. The page around it goes: its layout, text, pictures, videos and styles.</span></label></div>
-<div class="grid"><label class="check"><input type="checkbox" id="pick"><span>Let me choose the files<small>Before saving, shows everything that was found, with a tick for each. What you leave out under More options starts unticked.</small></span></label></div></fieldset>
+<div class="grid"><label class="check"><input type="checkbox" id="pick"><span>Let me choose the files<small>Before saving, shows everything that was found, with a tick for each. What you leave out under More options starts unticked.</small></span></label>
+<label class="check"><input type="checkbox" id="deep"><span>Look for everything<small>Also finds what the site didn't load yet, such as later levels: counts numbered files on, reads lists and compiled programs, and has game engines load all they know. Takes longer and asks the server for more.</small></span></label></div></fieldset>
 <fieldset><legend>What you get</legend><div class="pick three">
 <label><input type="radio" name="form" value="" checked><b>One HTML file</b><span>Everything in it. Opens with a double-click.</span></label>
 <label><input type="radio" name="form" value="folder"><b>HTML and a folder</b><span>For whole sites and games of gigabytes. The page asks for its folder once, and reads files as it needs them.</span></label>
@@ -95,7 +96,7 @@ const setup = async () => {
   if (first && s.options) {
     first = false; const o = s.options;
     for (const k of ['pages', 'wait', 'threads', 'compress', 'exclude']) if (o[k] != null) $(k).value = o[k];
-    for (const k of ['snapshot', 'links', 'live', 'minify', 'profile', 'pick', 'bare']) if (o[k] != null) $(k).checked = o[k];
+    for (const k of ['snapshot', 'links', 'live', 'minify', 'profile', 'pick', 'deep', 'bare']) if (o[k] != null) $(k).checked = o[k];
     if (o.browser && s.browsers.includes(o.browser)) $('browser').value = o.browser;
     for (const c of document.getElementsByName('skip')) c.checked = (o.skip || []).includes(c.value);
     for (const c of document.getElementsByName('scope')) c.checked = c.value == (o.scope || 'page');
@@ -150,7 +151,7 @@ const poll = async () => {
 };
 $('form').onsubmit = async e => {
   e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
-  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), form: f.get('form'), pick: $('pick').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), form: f.get('form'), pick: $('pick').checked, deep: $('deep').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
   catch (x) { fail(x); $('go').disabled = false; }
 };
 $('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };
