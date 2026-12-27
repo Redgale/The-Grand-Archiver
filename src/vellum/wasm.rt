@@ -1,0 +1,128 @@
+//! Follows the structure of a WebAssembly module byte by byte, so that the model knows an opcode from an operand.
+//! It never fails: where it loses its way, it finds it again at the next function.
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u8)]
+#[derive(Drop)]
+pub enum Field { Head, SecId, SecSize, Other, FuncCount, BodySize, DeclCount, DeclN, DeclType, Op, Sub, Block, Label, Local, Global, Call, TypeIx, Table, Align, Offset, I32, I64, Raw, BrCount, Mem, Lane, Data }
+
+#[derive(Drop)]
+pub struct Wasm {
+    pub field: Field,
+    queue: Vec<(Field, u32)>, // what follows, last first
+    pub nth: u32,             // which byte of the field this is
+    raw: u32,                 // bytes left of a field with a fixed length
+    value: u64, shift: u32,
+    pub part: u32,            // the bytes of this field so far
+    pos: usize, sec: u8, sec_end: usize, body_end: usize, prefix: u8,
+    pub ops: [u32; 8],        // the last opcodes
+    pub toks: [u32; 6],       // the last opcodes with their operands
+    pub last: [[u32; 3]; 32], // the last values of each kind of field
+    pub depth: u32,
+    pub fun: u32,
+}
+
+impl Wasm {
+    pub fn new() -> Wasm {
+        Wasm { field: Field::Head, queue: Vec::new(), nth: 0, raw: 8, value: 0, shift: 0, part: 0, pos: 0, sec: 0, sec_end: 0, body_end: usize::MAX, prefix: 0, ops: [0; 8], toks: [0; 6], last: [[0; 3]; 32], depth: 0, fun: 0 }
+    }
+    pub fn section(&self) -> u8 { self.sec }
+
+    /// Where a function is about to start: how much is left of the section.
+    pub fn function(&self) -> Option<usize> { if self.field == Field::BodySize && self.nth == 0 && self.sec_end > self.pos { Some(self.sec_end - self.pos) } else { None } }
+    /// Starts at a function in the middle of a module.
+    pub fn resume(&mut self, left: usize) { self.sec = 10; self.sec_end = left; self.enter(Field::BodySize, 0); }
+
+    fn enter(&mut self, f: Field, raw: u32) { self.field = f; self.raw = raw; self.nth = 0; self.part = 0; self.value = 0; self.shift = 0; }
+
+    fn next(&mut self) {
+        if let Some((f, raw)) = self.queue.pop() { self.enter(f, raw); return; }
+        if self.sec == 10 && self.body_end != usize::MAX && self.pos < self.body_end { self.enter(Field::Op, 1); }
+        else if self.sec == 10 && self.pos < self.sec_end { self.body_end = usize::MAX; self.enter(Field::BodySize, 0); }
+        else { self.sec = 0; self.enter(Field::SecId, 1); }
+    }
+
+    fn push(&mut self, l: &[(Field, u32)]) { for x in l.iter().rev() { self.queue.push(*x); } }
+
+    fn op(&mut self, c: u8) {
+        use Field::*;
+        for i in (1..8).rev() { self.ops[i] = self.ops[i - 1]; }
+        for i in (1..6).rev() { self.toks[i] = self.toks[i - 1]; }
+        self.ops[0] = c as u32 + 1; self.toks[0] = c as u32 + 1;
+        match c {
+            0x02 | 0x03 | 0x04 | 0x06 => { self.depth += 1; self.push(&[(Block, 0)]); }
+            0x0B => { self.depth = self.depth.saturating_sub(1); }
+            0x0C | 0x0D | 0x09 | 0x18 => self.push(&[(Label, 0)]),
+            0x07 | 0x08 => self.push(&[(TypeIx, 0)]),
+            0x0E => self.push(&[(BrCount, 0)]),
+            0x10 | 0x12 | 0xD2 => self.push(&[(Call, 0)]),
+            0x11 | 0x13 => self.push(&[(TypeIx, 0), (Table, 0)]),
+            0x14 | 0x15 => self.push(&[(TypeIx, 0)]),
+            0x1C => self.push(&[(Mem, 0), (DeclType, 1)]),
+            0x20..=0x22 => self.push(&[(Local, 0)]),
+            0x23 | 0x24 => self.push(&[(Global, 0)]),
+            0x25 | 0x26 => self.push(&[(Table, 0)]),
+            0x28..=0x3E => self.push(&[(Align, 0), (Offset, 0)]),
+            0x3F | 0x40 => self.push(&[(Mem, 0)]),
+            0x41 => self.push(&[(I32, 0)]),
+            0x42 => self.push(&[(I64, 0)]),
+            0x43 => self.push(&[(Raw, 4)]),
+            0x44 => self.push(&[(Raw, 8)]),
+            0xD0 => self.push(&[(DeclType, 1)]),
+            0xFB..=0xFE => { self.prefix = c; self.push(&[(Sub, 0)]); }
+            _ => {}
+        }
+    }
+
+    fn done(&mut self) {
+        use Field::*;
+        let v = self.value; let f = self.field;
+        match f {
+            SecId => { self.sec = self.part as u8; self.queue.push((SecSize, 0)); }
+            SecSize => {
+                self.sec_end = self.pos + v as usize;
+                if self.sec == 10 { self.queue.push((FuncCount, 0)); } else if v > 0 { self.queue.push((if self.sec == 11 { Data } else { Other }, (v as usize).min(u32::MAX as usize) as u32)); }
+            }
+            BodySize => { self.last[Local as usize] = [0; 3]; self.body_end = self.pos + v as usize; self.depth = 0; self.fun += 1; self.ops = [0; 8]; self.toks = [0; 6]; self.queue.push((DeclCount, 0)); }
+            DeclCount => { for _ in 0..v.min(5000) { self.push(&[(DeclN, 0), (DeclType, 1)]); } }
+            BrCount => { for _ in 0..=v.min(1 << 16) { self.queue.push((Label, 0)); } }
+            Sub => {
+                self.ops[0] = self.ops[0] << 9 | v as u32 & 511;
+                match (self.prefix, v) {
+                    (0xFC, 8) => self.push(&[(Mem, 0), (Mem, 0)]),
+                    (0xFC, 9) | (0xFC, 11) | (0xFC, 13) | (0xFC, 15..=17) => self.push(&[(Mem, 0)]),
+                    (0xFC, 10) | (0xFC, 12) | (0xFC, 14) => self.push(&[(Mem, 0), (Mem, 0)]),
+                    (0xFD, 0..=11) | (0xFD, 92) | (0xFD, 93) => self.push(&[(Align, 0), (Offset, 0)]),
+                    (0xFD, 12) | (0xFD, 13) => self.push(&[(Raw, 16)]),
+                    (0xFD, 21..=34) => self.push(&[(Lane, 1)]),
+                    (0xFD, 84..=91) => self.push(&[(Align, 0), (Offset, 0), (Lane, 1)]),
+                    (0xFE, 3) => self.push(&[(Mem, 0)]),
+                    (0xFE, _) => self.push(&[(Align, 0), (Offset, 0)]),
+                    (0xFB, 2..=5) | (0xFB, 8..=10) | (0xFB, 17..=19) => self.push(&[(TypeIx, 0), (Mem, 0)]),
+                    (0xFB, 0..=1) | (0xFB, 6..=7) | (0xFB, 11..=14) | (0xFB, 16) | (0xFB, 20..=23) => self.push(&[(TypeIx, 0)]),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if f as u8 > Op as u8 && f != Data {
+            let h = self.part.wrapping_add(self.nth);
+            let l = &mut self.last[f as usize]; l[2] = l[1]; l[1] = l[0]; l[0] = h;
+            self.toks[0] = (self.toks[0] ^ h).wrapping_mul(0x2C9277B5).rotate_left(11);
+        }
+        self.next();
+    }
+
+    pub fn byte(&mut self, c: u8) {
+        self.pos += 1; self.nth += 1;
+        self.part = if self.raw > 16 { c as u32 } else { self.part.wrapping_mul(0x2F0B_4C47).wrapping_add(c as u32 + 1) };
+        if self.field == Field::Op { self.op(c); self.next(); }
+        else if self.field == Field::SecId { self.part = c as u32; self.done(); }
+        else if self.raw > 0 { self.raw -= 1; if self.raw == 0 { self.done(); } }
+        else { if self.shift < 64 { self.value |= ((c & 127) as u64) << self.shift; } self.shift += 7; if c < 128 || self.shift >= 70 { self.done(); } }
+        // Lost: go on from where the function or the section ends.
+        if self.sec == 10 && self.body_end != usize::MAX && self.pos >= self.body_end { self.queue.clear(); if !(self.field == Field::BodySize && self.nth == 0) { self.next(); } }
+    }
+}

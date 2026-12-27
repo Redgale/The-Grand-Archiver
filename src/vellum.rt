@@ -1,0 +1,109 @@
+// Vellum packs web files (scripts, pages, styles, WebAssembly) smaller than Brotli and xz do, by guessing each bit from
+// what came before it. Unpacking takes as long as packing, and is done in a browser by a small WebAssembly module.
+
+pub mod contexts;
+pub mod model;
+pub mod wasm;
+
+use crate::vellum::model::{Coder, Plan};
+use std::vec::Vec;
+
+/// What a file is made of, which decides how it is modelled.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind { Page = 0, Script = 1, Style = 2, Json = 3, Code = 4, Data = 5 }
+
+impl Kind {
+    /// Tells by what is in a file.
+    pub fn of(d: &[u8]) -> Kind {
+        if d.starts_with(b"\0asm") { return Kind::Code; }
+        let start = &d[..d.len().min(1 << 16)];
+        let odd = start.iter().filter(|c| **c < 9 || **c > 13 && **c < 32).count();
+        if odd * 200 > start.len() { return Kind::Data; }
+        let has = |what: &[u8]| start.windows(what.len()).filter(|w| *w == what).count();
+        let first = start.iter().copied().find(|c| *c > 32 && *c < 128).unwrap_or(0);
+        if first == b'<' { return Kind::Page; }
+        if (first == b'{' || first == b'[') && has(b"\":") * 60 > start.len() / 10 { return Kind::Json; }
+        let script = has(b"function") + has(b"=>") + has(b"return") + has(b"var ") + has(b"const ") + has(b"){") + has(b"()");
+        let style = has(b"px") + has(b":0") + has(b"color") + has(b"}.") + has(b"margin") + has(b"display:");
+        if style > script * 2 { Kind::Style } else if script > 0 { Kind::Script } else if has(b"</") > 4 { Kind::Page } else { Kind::Json }
+    }
+}
+
+/// How much work goes into it, both ways.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Level { Fast = 0, Best = 1 }
+
+/// The plans, as the search found them.
+pub fn plans(kind: u8, level: u8) -> Vec<Plan> {
+    let text: &str = match (kind, level) {
+        (0, _) => PAGE, (1, _) => SCRIPT, (2, _) => STYLE, (3, _) => JSON, (4, _) => CODE, _ => DATA,
+    };
+    text.split(' ').map(|p| { let mut l = p.split('/').map(|s| s.split(',').map(|x| x.parse::<u8>().unwrap_or(0)).collect::<Vec<u8>>()); Plan { contexts: l.next().unwrap_or_default(), sets: l.next().unwrap_or_default() } }).collect()
+}
+
+const PAGE: &str = "1,2,3,4,0,24,33,31,34,35,38,43,51,56,10,13,69,47,57,103,101/1,2,4,5,6,20,21";
+const SCRIPT: &str = "1,2,3,4,0,24,33,31,34,35,38,43,51,56,10,13,69,47,57,103,101,109/1,2,4,5,6,20,21";
+const STYLE: &str = "1,2,3,4,0,24,33,31,34,35,38,43,51,56,10,13,69,47,57,103,101/1,2,4,5,6,20,21";
+const JSON: &str = "1,2,3,4,0,24,33,31,34,35,38,43,51,56,10,13,69,47,57,103,101/1,2,4,5,6,20,21";
+const CODE: &str = "0,1,2,3,4,6,72,73,74,75,76,77,78,79,80,82/1,2,4,5,6,40 0,1,2,3,4,6,13,14,15,18,20/1,2,3,4,5,6";
+const DATA: &str = "0,1,2,3,4,6,13,14,15,18,20/1,2,3,4,5,6";
+
+fn bits(size: usize) -> u32 { let mut b = 18; while b < 24 && (1usize << b) < size * 12 { b += 1; } b }
+
+fn number(out: &mut Vec<u8>, mut n: usize) { loop { let b = (n & 127) as u8; n >>= 7; if n == 0 { out.push(b); return; } out.push(b | 128); } }
+fn read(d: &[u8], i: &mut usize) -> Option<usize> {
+    let mut v = 0usize; let mut shift = 0;
+    loop { let b = *d.get(*i)?; *i += 1; if shift > 35 { return None; } v |= ((b & 127) as usize) << shift; shift += 7; if b < 128 { return Some(v); } }
+}
+
+/// Packs a file. The result starts with a byte for how it was done, and its size.
+pub fn pack(d: &[u8], kind: Kind, level: Level) -> Vec<u8> { pack_part(d, kind, level, 0) }
+
+/// Packs a piece from the middle of a WebAssembly module that starts at a function, with `left` bytes left of the code section.
+pub fn pack_part(d: &[u8], kind: Kind, level: Level, left: usize) -> Vec<u8> {
+    let mut out = vec![kind as u8 | (level as u8) << 4];
+    if left > 0 { out[0] |= 8; number(&mut out, left); }
+    number(&mut out, d.len());
+    let packed = model::pack(d, &plans(kind as u8, level as u8), bits(d.len()), left);
+    if packed.len() >= d.len() { out = vec![15]; number(&mut out, d.len()); out.extend_from_slice(d); } else { out.extend_from_slice(&packed); }
+    out
+}
+
+/// Where to cut a large file, so that its pieces can be unpacked side by side: the start of each piece, and what `pack_part`
+/// wants to know of it. Modules are cut between functions.
+pub fn cuts(d: &[u8], kind: Kind, most: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![(0, 0)];
+    if d.len() <= most + most / 4 { return out; }
+    let each = d.len() / d.len().div_ceil(most) + 1;
+    if kind == Kind::Code {
+        let mut w = wasm::Wasm::new(); let mut next = each;
+        for i in 0..d.len() {
+            if i >= next && d.len() - i > each / 4 {
+                if let Some(left) = w.function() { out.push((i, left)); next = i + each; }
+                else if w.section() == 11 && w.field == wasm::Field::Data { out.push((i, 0)); next = i + each; }
+            }
+            w.byte(d[i]);
+        }
+    } else { let mut i = each; while i < d.len() { out.push((i, 0)); i += each; } }
+    out
+}
+
+/// Unpacks bit by bit, so that a page can show how far it is.
+#[derive(Drop)]
+pub struct Unpacker { size: usize, coder: Option<Coder>, stored: Vec<u8> }
+
+impl Unpacker {
+    pub fn new(d: Vec<u8>) -> Option<Unpacker> {
+        let how = *d.first()?; let mut i = 1;
+        if how == 15 { let size = read(&d, &mut i)?; let s = d.get(i..i + size)?.to_vec(); return Some(Unpacker { size, coder: None, stored: s }); }
+        if how & 7 > 5 || how >> 4 > 1 { return None; }
+        let left = if how & 8 != 0 { read(&d, &mut i)? } else { 0 };
+        let size = read(&d, &mut i)?;
+        Some(Unpacker { size, coder: Some(Coder::new(d, i, size, plans(how & 7, how >> 4), bits(size), left)), stored: Vec::new() })
+    }
+    pub fn size(&self) -> usize { self.size }
+    pub fn run(&mut self, more: usize) { if let Some(c) = &mut self.coder { let to = c.done().len().saturating_add(more).min(self.size); c.run(to); } }
+    pub fn done(&self) -> &[u8] { match &self.coder { Some(c) => c.done(), None => &self.stored } }
+}
+
+pub fn unpack(d: &[u8]) -> Option<Vec<u8>> { let mut u = Unpacker::new(d.to_vec())?; u.run(usize::MAX); Some(u.done().to_vec()) }

@@ -25,6 +25,7 @@ pub struct Settings {
     pub live: bool,         // let the archive use the network for what it doesn't have
     pub keep_links: bool,   // links that lead out of the archive still work
     pub skip: Vec<String>,  // kinds of files to leave out, of skip::KINDS
+    pub compress: u8,       // 0: deflate, 1: Vellum's fast level, 2: its best
     pub base64: bool,       // files as text, not as raw bytes
     pub browser: String,
     pub out: String,
@@ -33,7 +34,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(url: &str) -> Settings {
         Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, snapshot: false, minify: true,
-            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), base64: false, browser: String::new(), out: String::new() }
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), base64: false, compress: 0, browser: String::new(), out: String::new() }
     }
 }
 

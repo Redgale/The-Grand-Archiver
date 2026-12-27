@@ -44,6 +44,7 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 <div><label class="top" for="wait">Seconds to wait for a page</label><input id="wait" type="number" min="3" max="600" value="30"><small>Big games may need more. Pages that go quiet end sooner.</small></div>
 <div><label class="top" for="threads">Imaginary threads</label><select id="threads"><option value="auto">When the site needs them</option><option value="on">Always</option><option value="off">Never</option></select><small>Stand in for SharedArrayBuffer, which files can't have.</small></div>
 <div><label class="top" for="browser">Browser</label><select id="browser"></select></div>
+<div class="wide"><label class="top" for="compress">Compression</label><select id="compress"><option value="normal">Normal: opens at once</option><option value="smaller">Smaller: takes a few seconds to open the first time</option><option value="smallest">Smallest: takes longest to make and to open the first time</option></select></div>
 <fieldset class="wide skip"><legend>Leave out</legend><div><label><input type="checkbox" name="skip" value="images"> Images</label><label><input type="checkbox" name="skip" value="video"> Video</label><label><input type="checkbox" name="skip" value="audio"> Audio</label><label><input type="checkbox" name="skip" value="fonts"> Fonts</label><label><input type="checkbox" name="skip" value="styles"> Style sheets</label><label><input type="checkbox" name="skip" value="text"> Text and data files</label></div><small>Makes a smaller file. Images turn blank and sounds silent. Without style sheets or data files, many sites and games break.</small></fieldset>
 <label class="check"><input type="checkbox" id="snapshot"><span>Keep only how it looks<small>The page as it stands, without its scripts. Good for articles.</small></span></label>
 <label class="check"><input type="checkbox" id="links"><span>Let links lead out of the archive<small>Otherwise a link to anything that wasn't saved does nothing.</small></span></label>
@@ -92,7 +93,7 @@ const poll = async () => {
 };
 $('form').onsubmit = async e => {
   e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
-  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, skip: f.getAll('skip')}); }
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, skip: f.getAll('skip')}); }
   catch (x) { fail(x); $('go').disabled = false; }
 };
 $('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };

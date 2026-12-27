@@ -1,5 +1,6 @@
 //! The Grand Archiver: saves a site, or a part of one, as a single HTML file that works on its own.
 
+mod vellum;
 mod browser;
 mod bundle;
 mod capture;
@@ -37,6 +38,9 @@ const HELP: &str = "The Grand Archiver
   --links              links that lead out of the archive keep working
   --skip KINDS         leave out files, as in images,fonts: images, video, audio, fonts, styles, text
                        (text is JSON, XML, plain text and subtitles; the page's own words always stay)
+  --compress LEVEL     normal (default); smaller or smallest: about a third less for code, styles and WebAssembly, but
+                       slower to make and, the first time, to open
+  --base64             write the files inside as text; larger by a third, but survives being pasted or edited
   --no-minify          leave scripts, styles and markup as they were sent
   --browser PATH       which Chromium, Chrome, Edge or Brave to use
 ";
@@ -79,6 +83,8 @@ fn command(args: &[String]) -> Result<(), String> {
                 }
                 i += 1;
             }
+            "--compress" => { set.compress = match value(i)?.as_str() { "normal" => 0, "smaller" => 1, "smallest" => 2, _ => return Err("--compress is normal, smaller or smallest".to_string()) }; i += 1; }
+            "--base64" => set.base64 = true,
             "--manual" => set.manual = true,
             "--no-play" => set.play = false,
             "--snapshot" => set.snapshot = true,
@@ -119,6 +125,7 @@ fn main() {
     let result = match first {
         "-h" | "--help" | "help" => { print!("{}", HELP); Ok(()) }
         "js" if args.len() == 3 => rewrite_file(&args[1], &args[2]),
+        "pack" | "unpack" if args.len() == 3 => pack_file(first == "pack", &args[1], &args[2]),
         "" => gui::run(),
         "serve" if args.len() == 2 => {
             let path = std::path::PathBuf::from(args[1].as_str());
@@ -128,6 +135,13 @@ fn main() {
         _ => command(&args),
     };
     if let Err(e) = result { eprintln!("error: {}", e); std::process::exit(1); }
+}
+
+/// `pack IN OUT` and `unpack IN OUT`, for tests.
+fn pack_file(pack: bool, from: &str, to: &str) -> Result<(), String> {
+    let d = std::fs::read(from).map_err(|e| format!("can't read {}: {}", from, e))?;
+    let o = if pack { vellum::pack(&d, vellum::Kind::of(&d), vellum::Level::Best) } else { match vellum::unpack(&d) { Some(o) => o, None => return Err(format!("{} isn't packed", from)) } };
+    std::fs::write(to, &o).map_err(|e| format!("can't write {}: {}", to, e))
 }
 
 /// For tests/js-corpus.mjs.

@@ -1,0 +1,245 @@
+//! The pool of contexts and circumstances that a plan picks from.
+
+use std::vec::Vec;
+use crate::vellum::model::mix;
+use crate::vellum::wasm::{Field, Wasm};
+
+pub const POOL: usize = 128;
+pub const TEXT: usize = 24;  // where those for text start
+pub const CODE: usize = 72;  // where those for wasm start
+
+#[derive(Drop)]
+pub struct Contexts { pub h: [u32; POOL], pub c4: u64, c8: u64, t: Text, n: Nest, w: Wasm, pub which: u8 }
+
+#[derive(Drop)]
+struct Open { c: u8, word: u32, at: u32 }
+
+/// A bracket or quote that is open, and what stood in it so far. A group within it counts as one token once it is closed.
+#[derive(Drop)]
+struct Group { c: u8, before: u32, tokens: u64, all: u32, last: u32, parts: u32 }
+
+pub const NEST: usize = 100; // where the contexts of groups start
+
+#[derive(Drop)]
+struct Nest { open: Vec<Group>, earlier: Vec<u32>, twin: u32, word: u32, wlen: u32, before: u32, part_at: Vec<u32> }
+
+impl Nest {
+    fn new() -> Nest { Nest { open: vec![Group { c: 0, before: 0, tokens: 0, all: 0, last: 0, parts: 0 }], earlier: vec![0; 4096], twin: 0, word: 0, wlen: 0, before: 0, part_at: vec![0; 65536] } }
+
+    fn token(&mut self, t: u32) { let g = self.open.last_mut().unwrap(); g.tokens = g.tokens << 12 | (t & 0xFFF) as u64; g.all = mix(g.all, t); self.before = t; }
+
+    fn enter(&mut self, c: u8, at: u32) {
+        if self.open.len() >= 400 { self.open.remove(1); }
+        let before = mix(self.before, c as u32);
+        let e = &mut self.earlier[(before >> 20) as usize];
+        self.twin = *e; *e = at;
+        self.open.push(Group { c, before, tokens: 0, all: 0, last: 0, parts: 0 });
+    }
+    fn leave(&mut self) { if self.open.len() > 1 { let g = self.open.pop().unwrap(); self.token(0x800 | g.c as u32); self.twin = 0; } }
+
+    fn byte(&mut self, c: u8, was: u8, at: u32) {
+        let k = class(c);
+        if self.twin != 0 { self.twin += 1; }
+        let inside = self.open.last().unwrap().c;
+        let quoted = inside == b'"' || inside == b'\'';
+        if k <= 4 { self.word = if self.wlen == 0 { mix(c as u32, 3) } else { mix(self.word, c as u32) }; self.wlen += 1; }
+        else {
+            if self.wlen > 0 { let w = if self.wlen > 2 { self.word & 0x3FF | 0x400 } else { 1 }; self.token(w); self.word = 0; self.wlen = 0; }
+            if quoted {
+                if c == inside && was != b'\\' || c == b'\n' { self.leave(); } else if c > 32 { self.token(c as u32); }
+            } else { match c {
+                b'(' | b'[' | b'{' | b'"' | b'<' => self.enter(c, at),
+                b'\'' if class(was) > 4 => self.enter(c, at),
+                b')' | b']' | b'}' | b'>' => { let want = match c { b')' => b'(', b']' => b'[', b'}' => b'{', _ => b'<' }; let n = self.open.len(); let mut hit = false; for i in 0..3 { if n > i + 1 && self.open[n - 1 - i].c == want { for _ in 0..=i { self.leave(); } hit = true; break; } } if !hit { self.token(c as u32); } }
+                _ => if c > 32 {
+                    self.token(c as u32);
+                    if c == b',' || c == b';' {
+                        // The same part of the last such group: its place, by what stands before the group and the number.
+                        let g = self.open.last_mut().unwrap(); g.parts += 1; g.all = 0;
+                        let e = &mut self.part_at[(mix(g.before, g.parts.min(200)) >> 16) as usize]; self.twin = *e; *e = at;
+                    }
+                }
+            } }
+        }
+        let g = self.open.last_mut().unwrap(); g.last = g.last << 8 | c as u32;
+    }
+
+    fn compute(&self, h: &mut [u32], hist: &[u8], c1: u32) {
+        let g = self.open.last().unwrap(); let n = self.open.len(); let up = if n > 1 { &self.open[n - 2] } else { g };
+        let w = mix(self.word, self.wlen.min(1)); let f = |x: u64| mix(x as u32, (x >> 32) as u32 + 9);
+        h[0] = mix(w, (g.tokens & 0xFFFFFF) as u32); h[1] = mix(w, f(g.tokens & 0xFFFFFFFFF)); h[2] = mix(w, f(g.tokens)); h[3] = mix(mix(w, g.all), g.before);
+        h[4] = mix(mix(w, g.before), g.parts); h[5] = mix(mix(w, g.before), up.before); h[6] = mix(mix(h[5], g.parts), up.parts.min(3));
+        let t = if self.twin != 0 { hist[(self.twin - 1) as usize] as u32 + 1 } else { 0 };
+        h[7] = mix(t, c1); h[8] = mix(mix(t, g.before), w); h[9] = mix(g.last, c1); h[10] = mix(mix(w, (g.tokens & 0xFFF) as u32), up.before);
+        h[11] = mix(mix(w, (g.tokens & 0xFFFFFF) as u32), g.before); h[12] = mix(t, w); h[13] = mix(mix(w, (up.tokens & 0xFFFFFF) as u32), (g.tokens & 0xFFF) as u32);
+    }
+}
+
+#[derive(Drop)]
+struct Text {
+    word: u32, wlen: u32, w: [u32; 5], sub: u32, subs: [u32; 2], gap: u32,
+    skel: u64, shape: u64, shapes: u64, stack: Vec<Open>,
+    quote: u8, quoted: u32, clause: u32, clauses: u32, stmt: u32, before: u32, prop: u32, tag: u32,
+    one: Vec<u32>, two: Vec<u32>, after: Vec<u32>, foretold: u32, at: u32,
+    line: usize, above: usize, digits: u64, last: [u32; 3],
+}
+
+fn class(c: u8) -> u64 {
+    match c { b'0'..=b'9' => 1, b'a'..=b'z' => 2, b'A'..=b'Z' => 3, b'_' | b'$' | 128..=255 => 4, b' ' | b'\t' => 5, b'\n' | b'\r' => 6, b'"' | b'\'' | b'`' => 7, b'(' | b'[' | b'{' | b'<' => 8, b')' | b']' | b'}' | b'>' => 9, b',' | b';' => 10, b'.' => 11, b':' | b'?' => 12, b'=' | b'!' | b'&' | b'|' => 13, b'/' | b'\\' => 14, _ => 15 }
+}
+
+impl Text {
+    fn new() -> Text { Text { word: 0, wlen: 0, w: [0; 5], sub: 0, subs: [0; 2], gap: 0, skel: 0, shape: 0, shapes: 0, stack: Vec::new(), quote: 0, quoted: 0, clause: 0, clauses: 0, stmt: 0, before: 0, prop: 0, tag: 0, one: vec![0; 256], two: vec![0; 65536], after: vec![0; 65536], foretold: 0, at: 0, line: 0, above: 0, digits: 0, last: [0; 3] } }
+
+    fn byte(&mut self, c: u8, c4: u64, hist: &[u8]) {
+        self.at += 1;
+        let c2 = (c4 >> 8 & 255) as usize; let c3 = (c4 >> 16 & 255) as usize;
+        let v = &mut self.one[c2]; *v = *v << 8 | c as u32;
+        let v = &mut self.two[c3 << 8 | c2]; *v = *v << 8 | c as u32;
+        let k = class(c);
+        self.shape = self.shape << 4 | k;
+        // Runs of one class count once.
+        let fold = if k == 3 || k == 4 { 2 } else { k };
+        if self.shapes & 15 != fold || fold > 6 { self.shapes = self.shapes << 4 | fold; }
+        self.digits = self.digits << 8 | if k == 1 { b'0' } else { c } as u64;
+        if k <= 4 {
+            if self.wlen == 0 { self.word = 0; self.sub = 0; }
+            if k == 3 && c2 as u8 >= b'a' && c2 as u8 <= b'z' || c == b'_' { self.subs[1] = self.subs[0]; self.subs[0] = self.sub; self.sub = 0; }
+            self.word = mix(self.word.wrapping_add(c as u32 + 1), 7); self.wlen += 1;
+            self.sub = mix(self.sub.wrapping_add((c | 32) as u32 + 1), 8);
+        } else {
+            if self.wlen > 0 {
+                let i = (self.w[0] >> 16) as usize; self.after[i] = self.word;
+                for i in (1..5).rev() { self.w[i] = self.w[i - 1]; }
+                self.w[0] = self.word; self.gap = 0;
+                self.subs[1] = self.subs[0]; self.subs[0] = self.sub;
+                self.foretold = self.after[(self.word >> 16) as usize];
+                // Short names are arbitrary where code is minified, long ones aren't.
+                self.skel = self.skel << 8 | if self.wlen > 2 { (self.word & 127) as u64 | 128 } else { 1 };
+                self.clause = mix(self.clause, if self.wlen > 2 { self.word } else { 1 });
+                self.stmt = mix(self.stmt, if self.wlen > 2 { self.word } else { 1 });
+            }
+            self.word = 0; self.wlen = 0; self.sub = 0;
+            self.gap = mix(self.gap, c as u32 + 1);
+            if c > 32 { self.skel = self.skel << 8 | c as u64; self.clause = mix(self.clause, c as u32); self.stmt = mix(self.stmt, c as u32); }
+            if self.quote != 0 { if c == self.quote && c2 as u8 != b'\\' || c == b'\n' && self.quote != b'`' { self.quote = 0; self.quoted = 0; } }
+            else if k == 7 { self.quote = c; self.quoted = 0; }
+            if self.quote == 0 || self.quote != b'\'' && self.quote != b'"' {
+                match c {
+                    b'(' | b'[' | b'{' => { if self.stack.len() < 256 { let w = if c2 == 32 || self.before > 64 || self.before == 41 { self.w[0] } else { self.before }; self.stack.push(Open { c, word: w, at: self.at }); } self.clause = 0; }
+                    b')' | b']' | b'}' => { if let Some(o) = self.stack.pop() { self.clauses = o.word; } self.clause = c as u32; }
+                    b'<' => { self.stack.clear(); self.stack.push(Open { c, word: 0, at: self.at }); }
+                    b'>' => { if let Some(Open { c: b'<', .. }) = self.stack.last() { self.stack.pop(); self.clause = 0; } }
+                    _ => {}
+                }
+            }
+            if c == b';' || c == b'{' || c == b'}' || c == b'\n' || c == b'>' { self.stmt = 0; self.last[2] = self.last[1]; self.last[1] = self.last[0]; self.last[0] = self.w[0]; }
+            if c == b';' || c == b',' { self.clause = c as u32; }
+            if c == b':' || c == b'=' { self.prop = self.w[0]; }
+            if c2 as u8 == b'<' && c != b'/' { self.tag = 0; }
+            if c > 32 { self.before = c as u32; }
+        }
+        if self.quote != 0 && k != 7 { self.quoted = mix(self.quoted, c as u32 + 1); }
+        if hist.len() > 1 && c4 >> 8 & 255 == b'<' as u64 { self.tag = c as u32; } else if self.tag != 0 && self.tag < 1 << 31 { if k <= 4 { self.tag = mix(self.tag, c as u32) & 0x7FFFFFFF; } else { self.tag |= 1 << 31; } }
+        if c == b'\n' { self.above = self.line; self.line = hist.len(); }
+    }
+
+    fn top(&self) -> (u32, u32, u32) { match self.stack.last() { Some(o) => (o.c as u32, o.word, (self.at - o.at).min(255)), None => (0, 0, 0) } }
+}
+
+impl Contexts {
+    pub fn new(which: u8) -> Contexts { Contexts { h: [0; POOL], c4: 0, c8: 0, t: Text::new(), n: Nest::new(), w: Wasm::new(), which } }
+
+    /// Whether what follows is no code: a module's data, names or constants.
+    pub fn in_data(&self) -> bool { matches!(self.w.field, Field::Data | Field::Other | Field::Raw) }
+    pub fn resume(&mut self, left: usize) { self.w.resume(left); }
+
+    pub fn byte(&mut self, c: u8, hist: &[u8]) {
+        self.c8 = self.c8 << 8 | self.c4 >> 56;
+        self.c4 = self.c4 << 8 | c as u64;
+        if self.which & 1 != 0 { self.t.byte(c, self.c4, hist); self.n.byte(c, (self.c4 >> 8) as u8, hist.len() as u32); }
+        if self.which & 2 != 0 { self.w.byte(c); }
+    }
+
+    pub fn compute(&mut self, hist: &[u8], expect: u32) {
+        let c = self.c4; let h = &mut self.h;
+        let f = |x: u64| mix(x as u32, (x >> 32) as u32 ^ 0x5bd1);
+        let c1 = (c & 255) as u32; let c2 = (c & 0xFFFF) as u32;
+        h[0] = 0;
+        for n in 1..8 { h[n] = f(c & ((1u64 << (n * 8)) - 1)); }
+        h[8] = f(c); h[9] = mix(f(c), f(self.c8 & 0xFFFFFFFF));
+        h[10] = mix(expect, c1); h[11] = mix(expect, 1); h[12] = mix(expect, c2);
+        h[13] = (c >> 8 & 0xFFFF) as u32; h[14] = (c >> 16 & 0xFFFF) as u32; h[15] = (c >> 8 & 0xFFFFFF) as u32; h[16] = (c >> 24 & 0xFFFF) as u32;
+        h[17] = (c & 0xFF00FF) as u32; h[18] = (c & 0xF0F0F0F0) as u32; h[19] = (c >> 24 & 255) as u32 | (c >> 48 & 0xFF00) as u32;
+        let al = hist.len() as u32 & 3;
+        h[20] = al; h[21] = mix((c >> 24 & 255) as u32, al); h[22] = mix((c >> 8 & 0xFFFFFF) as u32, al); h[23] = mix((c >> 56) as u32, al);
+        if self.which & 1 != 0 {
+            self.n.compute(&mut h[NEST..], hist, c1);
+            let t = &self.t; let h = &mut h[TEXT..CODE];
+            let (top, tw, ta) = t.top();
+            let w0 = mix(t.word, if t.wlen == 0 { t.gap } else { 0 });
+            let i1 = t.one[c1 as usize]; let i2 = t.two[c2 as usize];
+            let sh = f(t.shapes & 0xFFFF); 
+            h[0] = mix(t.word, c1); h[1] = mix(w0, t.w[0]); h[2] = mix(h[1], t.w[1]); h[3] = mix(h[2], t.w[2]);
+            h[4] = mix(w0, t.w[1]); h[5] = mix(w0, t.w[2]); h[6] = mix(mix(t.word, t.w[0]), t.before);
+            h[7] = mix(t.word, (t.skel & 0xFFFF) as u32); h[8] = mix(t.word, (t.skel & 0xFFFFFF) as u32); h[9] = mix(t.word, f(t.skel & 0xFFFFFFFFFF)); h[10] = mix(t.word, f(t.skel));
+            h[11] = mix(mix(t.word, tw), top | t.before << 8); h[12] = mix(mix(tw, top), c2); h[13] = mix(mix(t.word, top), ta);
+            h[14] = mix(i2 & 0xFFFF, c1); h[15] = mix(i1 & 0xFFFFFF, c1); h[16] = mix(i1 & 0xFFFF, c2); h[17] = mix(i2 & 0xFFFFFF, c2); h[18] = i2 & 0xFF | (i1 & 0xFFFF) << 8;
+            h[19] = f(t.shape & 0xFFFFFFFF); h[20] = f(t.shape); h[21] = mix(f(t.shape & 0xFFFFFF), c1); h[22] = mix(f(t.shape & 0xFFFFFFFFFFFF), c2);
+            h[23] = mix(sh, c1); h[24] = mix(f(t.shapes & 0xFFFFFFFF), c1); h[25] = mix(f(t.shapes), c1); h[26] = mix(f(t.shapes & 0xFFFFFFFF), t.word); h[27] = mix(f(t.shapes & 0xFFFFFFFFFFFF), t.wlen.min(7));
+            h[28] = mix(t.word, t.foretold); h[29] = mix(t.word, t.clause); h[30] = mix(t.word, t.stmt); h[31] = mix(mix(t.word, t.clause), tw);
+            h[32] = mix(t.sub, c1); h[33] = mix(t.sub, t.subs[0]); h[34] = mix(mix(t.sub, t.subs[0]), t.subs[1]);
+            h[35] = mix(t.word, t.prop); h[36] = mix(w0, t.tag); h[37] = mix(t.quoted, t.quote as u32); h[38] = mix(mix(t.word, t.last[0]), t.last[1]);
+            h[39] = f(t.digits & 0xFFFFFF); h[40] = f(t.digits & 0xFFFFFFFFFF); h[41] = f(t.digits);
+            let col = hist.len() - t.line; let up = if t.above + col < t.line { hist[t.above + col] as u32 } else { 0 };
+            h[42] = mix(up, c1); h[43] = mix(up, col.min(255) as u32); h[44] = mix(mix(t.clauses, t.before), t.word);
+            let deep = t.stack.len(); let t2 = if deep > 1 { t.stack[deep - 2].word } else { 0 };
+            h[45] = mix(mix(t.word, tw), mix(t2, top)); h[46] = mix(mix(t.word, t.wlen), deep.min(15) as u32); h[47] = mix(mix(sh, t.word), tw);
+        }
+        if self.which & 2 != 0 {
+            let w = &self.w; let h = &mut h[CODE..];
+            let at = mix(w.part.wrapping_add(w.nth), w.field as u32 + 100);
+            let o = &w.ops; let k = &w.toks; let l = &w.last[w.field as usize]; let lo = &w.last[Field::Local as usize];
+            h[0] = at; h[1] = mix(at, o[0]); h[2] = mix(h[1], o[1]); h[3] = mix(h[2], o[2]); h[4] = mix(h[3], o[3]); h[5] = mix(h[4], mix(o[4], o[5])); h[6] = mix(h[5], mix(o[6], o[7]));
+            h[7] = mix(at, k[0]); h[8] = mix(h[7], k[1]); h[9] = mix(h[8], k[2]); h[10] = mix(h[9], k[3]); h[11] = mix(h[10], mix(k[4], k[5]));
+            h[12] = mix(h[1], l[0]); h[13] = mix(mix(at, l[0]), l[1]); h[14] = mix(h[13], mix(l[2], o[0])); h[15] = mix(h[1], lo[0]); h[16] = mix(h[1], k[1]); h[17] = mix(h[15], lo[1]);
+            h[18] = mix(h[1], o[2]); h[19] = mix(h[2], w.last[Field::Offset as usize][0]); h[20] = mix(h[1], w.last[Field::Call as usize][0]); h[21] = mix(h[2], w.depth.min(20)); h[22] = mix(h[1], w.last[Field::I32 as usize][0]);
+            h[23] = mix(mix(at, l[0]), k[0]); h[24] = mix(mix(at, k[1]), k[2]); h[25] = mix(h[1], k[2]); h[26] = mix(at, w.fun); h[27] = mix(h[1], w.fun);
+        }
+    }
+
+    /// The circumstances that weights are picked by.
+    pub fn circumstance(&self, which: u8, c0: usize, bit: usize, long: usize, expect: usize, expected: usize, known: usize) -> usize {
+        let c = self.c4 as usize; let t = &self.t; let w = &self.w;
+        match which {
+            0 => 0,
+            1 => c0,
+            2 => c & 255,
+            3 => (long * 3 + expect) * 8 + bit + 120 * known,
+            4 => known * 8 + bit,
+            5 => (c >> 8 & 255) * 8 + bit,
+            6 => if expect > 0 { expected + 256 * long } else { 0 },
+            7 => (c & 255) * 8 + bit,
+            8 => (c >> 16 & 255) * 8 + bit,
+            9 => c0 | (class(c as u8) as usize & 7) << 8,
+            20 => { let (top, _, _) = t.top(); (top as usize & 15) * 4 * 8 + t.wlen.min(3) as usize * 8 + bit + 512 * (t.before as usize >> 4 & 3) }
+            21 => (t.shapes & 0xFF) as usize * 8 + bit,
+            22 => (t.shape & 0xFF) as usize * 8 + bit,
+            23 => t.wlen.min(15) as usize * 8 + bit + 128 * (t.shapes as usize & 15),
+            24 => (mix(t.word, t.before) >> 21) as usize,
+            25 => (t.top().1 >> 21) as usize,
+            26 => t.before as usize * 8 + bit,
+            27 => t.stack.len().min(15) * 8 + bit + 128 * (t.quote as usize & 7),
+            28 => (t.w[0] >> 24) as usize * 8 + bit,
+            29 => { let g = self.n.open.last().unwrap(); (g.c as usize & 15) * 8 + bit + 128 * (g.parts.min(3) as usize) + 512 * (self.n.wlen.min(3) as usize) }
+            30 => { let g = self.n.open.last().unwrap(); (g.tokens & 0xFF) as usize * 8 + bit }
+            40 => w.field as usize * 8 + bit + 256 * w.nth.min(7) as usize,
+            41 => (w.ops[0] as usize & 255) * 8 + bit,
+            42 => (w.ops[1] as usize & 255) * 8 + bit,
+            43 => (mix(w.ops[0], w.ops[1]) >> 24) as usize * 8 + bit,
+            44 => c0 | (w.field as usize & 7) << 8,
+            45 => (w.last[w.field as usize][0] & 255) as usize * 8 + bit,
+            _ => 0,
+        }
+    }
+}

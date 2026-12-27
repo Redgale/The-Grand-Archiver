@@ -7,6 +7,7 @@ use crate::js;
 use crate::json::{self, J};
 use crate::skip;
 use crate::urls;
+use crate::vellum::{self, Kind, Level};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,8 @@ use std::sync::{Arc, Mutex};
 const LOADER: &str = include_str!("runtime/loader.html");
 const RUNTIME: &str = include_str!("runtime/runtime.js");
 const THREADS: &str = include_str!("runtime/threads.js");
+const UNPACKER: &str = include_str!("runtime/vellum.js");
+const UNPACKER_WASM: &[u8] = include_bytes!("runtime/vellum.wasm");
 
 fn is_js(r: &Res) -> bool { r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("ecmascript") }
 fn is_css(r: &Res) -> bool { r.kind == "Stylesheet" || r.mime == "text/css" }
@@ -79,10 +82,66 @@ fn pack_all(files: Vec<Vec<u8>>) -> Vec<Blob> {
     out
 }
 
+/// Packs what can be packed with Vellum: files of a kind together, in pieces that a browser can unpack side by side.
+/// Tells the order of the files, and gives the pieces.
+fn squeeze(blobs: &Vec<Blob>, kinds: &Vec<Kind>, level: Level, progress: &Shared) -> (Vec<usize>, Vec<Vec<u8>>) {
+    let most = if level == Level::Best { 4 << 20 } else { 8 << 20 };
+    let all = [Kind::Page, Kind::Script, Kind::Style, Kind::Json, Kind::Data, Kind::Code];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for k in all.iter() { let mut g = Vec::new(); for i in 0..blobs.len() { if kinds[i] == *k && blobs[i].deflated { g.push(i); } } groups.push(g); }
+    let mut order: Vec<usize> = Vec::new();
+    // What to pack: the bytes, their kind, and what is left of the code section.
+    let mut jobs: Vec<(usize, Vec<u8>, Kind, usize)> = Vec::new();
+    for (g, k) in groups.iter().zip(all.iter()) {
+        let mut piece: Vec<u8> = Vec::new();
+        for (n, i) in g.iter().enumerate() {
+            order.push(*i);
+            let raw = &blobs[*i].raw;
+            let cuts = vellum::cuts(raw, *k, most);
+            if cuts.len() > 1 {
+                if !piece.is_empty() { jobs.push((jobs.len(), std::mem::take(&mut piece), *k, 0)); }
+                for (c, (from, left)) in cuts.iter().enumerate() { let to = if c + 1 < cuts.len() { cuts[c + 1].0 } else { raw.len() }; jobs.push((jobs.len(), raw[*from..to].to_vec(), *k, *left)); }
+                continue;
+            }
+            piece.extend_from_slice(raw);
+            if *k == Kind::Code || piece.len() >= most || n + 1 == g.len() { jobs.push((jobs.len(), std::mem::take(&mut piece), *k, 0)); }
+        }
+        if !piece.is_empty() { jobs.push((jobs.len(), piece, *k, 0)); }
+    }
+    let count = jobs.len();
+    say(progress, &format!("Compressing {} pieces hard; this takes a while", count));
+    jobs.sort_by(|a, b| a.1.len().cmp(&b.1.len())); // the largest go first, from the end
+    let jobs = Arc::new(Mutex::new(jobs));
+    let done: Arc<Mutex<Vec<(usize, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cores = match std::thread::available_parallelism() { Ok(n) => n.get().min(16), Err(_) => 2 };
+    let mut threads = Vec::new();
+    for _ in 0..cores.min(count.max(1)) {
+        let jobs = jobs.clone(); let done = done.clone(); let progress = progress.clone();
+        threads.push(std::thread::spawn(move || loop {
+            let job = jobs.lock().pop();
+            match job {
+                Some((i, raw, kind, left)) => {
+                    let p = vellum::pack_part(&raw, kind, level, left);
+                    let n = { let mut d = done.lock(); d.push((i, p)); d.len() };
+                    if n == count || n % 4 == 0 { say(&progress, &format!("Compressed {} of {}", n, count)); }
+                }
+                None => break,
+            }
+        }));
+    }
+    for t in threads { let _ = t.join(); }
+    let mut list = std::mem::take(&mut *done.lock());
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (_, p) in list { out.push(p); }
+    (order, out)
+}
+
 pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Result<u64, String> {
     let Capture { res, pages, isolated, agent, missed: _ } = cap;
     let mut files: Vec<Vec<u8>> = Vec::new();
     let mut known: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut kinds: Vec<Kind> = Vec::new();
     let mut entries: Vec<J> = Vec::new();
     let mut left = 0;
     for mut r in res {
@@ -122,22 +181,29 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
         let same = known.entry(h).or_default();
         let mut at = None;
         for &k in same.iter() { if files[k] == body { at = Some(k); } }
-        let at = match at { Some(k) => k, None => { same.push(files.len()); files.push(body); files.len() - 1 } };
+        let at = match at { Some(k) => k, None => {
+            kinds.push(if document || mime.contains("svg") { Kind::Page } else if script { Kind::Script } else if sheet { Kind::Style } else if mime.contains("json") { Kind::Json } else { Kind::of(&body) });
+            same.push(files.len()); files.push(body); files.len() - 1
+        } };
         item.push(("b", json::n(at)));
         entries.push(json::obj(item));
     }
     if left > 0 { say(progress, &format!("Left out {} files ({})", left, set.skip.join(", "))); }
     say(progress, &format!("Packing {} files", files.len()));
     let blobs = pack_all(files);
+    let (order, packs) = if set.compress > 0 { squeeze(&blobs, &kinds, if set.compress > 1 { Level::Best } else { Level::Fast }, progress) } else { (Vec::new(), Vec::new()) };
+    let inside: std::collections::HashSet<usize> = order.iter().copied().collect();
     let mut sizes: Vec<J> = Vec::new();
     for b in &blobs { sizes.push(J::Num(if b.deflated { b.raw.len() as f64 } else { -(b.raw.len() as f64) })); }
     let mut list: Vec<J> = Vec::new();
     for p in &pages { list.push(json::obj(vec![("u", json::s(&p.url)), ("t", json::s(&p.title))])); }
+    let mut key = String::new(); for p in &packs { key.push_str(&format!("{:x}", codec::hash(p))); }
+    let key = format!("{:x}", codec::hash(key.as_bytes()));
     let id = format!("{:x}", codec::hash(format!("{}{}", pages[0].url, agent).as_bytes()));
     let title = if pages[0].title.is_empty() { pages[0].url.clone() } else { pages[0].title.clone() };
     let index = json::obj(vec![
         ("v", json::n(1)), ("id", json::s(&id)), ("pages", J::Arr(list)), ("isolated", J::Bool(isolated)), ("threads", json::s(&set.threads)),
-        ("live", J::Bool(set.live)), ("links", J::Bool(set.keep_links)), ("snapshot", J::Bool(set.snapshot)), ("agent", json::s(&agent)), ("sizes", J::Arr(sizes)), ("res", J::Arr(entries)),
+        ("live", J::Bool(set.live)), ("links", J::Bool(set.keep_links)), ("snapshot", J::Bool(set.snapshot)), ("agent", json::s(&agent)), ("sizes", J::Arr(sizes)), ("packed", J::Arr(order.iter().map(|i| json::n(*i)).collect())), ("packs", json::n(packs.len())), ("key", json::s(&key)), ("res", J::Arr(entries)),
     ]);
 
     // Written beside its place and then moved there, so that a failure never leaves half an archive.
@@ -154,17 +220,23 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
     put(&mut w, "<script type=\"application/json\" id=\"ga-index\">".as_bytes());
     put(&mut w, &ascii(&index.text(), true).as_bytes());
     put(&mut w, "</script>\n".as_bytes());
-    for (i, b) in blobs.iter().enumerate() {
+    let wasm = if packs.is_empty() { Vec::new() } else { codec::deflate(UNPACKER_WASM) };
+    let mut parts: Vec<(String, &[u8])> = Vec::new();
+    for (i, b) in blobs.iter().enumerate() { if !inside.contains(&i) { parts.push((i.to_string(), if b.deflated { &b.packed } else { &b.raw })); } }
+    for (i, p) in packs.iter().enumerate() { parts.push((format!("p{}", i), p)); }
+    if !wasm.is_empty() { parts.push(("wasm".to_string(), &wasm)); }
+    for (i, b) in parts.iter() {
         put(&mut w, format!("<script type=\"text/plain\" id=\"ga-{}\"{}>", i, if set.base64 { "" } else { " data-raw" }).as_bytes());
         // In pieces that base64 joins without padding.
-        for piece in (if b.deflated { &b.packed } else { &b.raw }).chunks(3 << 18) {
+        for piece in b.chunks(3 << 18) {
             if set.base64 { put(&mut w, codec::b64(piece).as_bytes()); } else { let mut o = Vec::new(); codec::plain(piece, &mut o); put(&mut w, &o); }
         }
         put(&mut w, "</script>\n".as_bytes());
     }
     let runtime = js::rewrite(RUNTIME, "", true).code;
     let threads = js::rewrite(THREADS, "", true).code;
-    let after = after.replace("{{RUNTIME}}", &format!("{}\n{}", threads, runtime));
+    let unpacker = if packs.is_empty() { String::new() } else { js::rewrite(UNPACKER, "", true).code };
+    let after = after.replace("{{RUNTIME}}", &format!("{}\n{}\n{}", unpacker, threads, runtime));
     put(&mut w, after.as_bytes());
     drop(put);
     if ok.is_ok() { ok = w.flush().map_err(|e| format!("can't write the archive: {}", e)); }

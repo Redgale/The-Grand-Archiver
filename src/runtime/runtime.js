@@ -607,6 +607,33 @@ async function GA_run(A, d) {
   else importScripts(d.main);
 }
 
+// Unpacks what was packed with Vellum. That takes a while, so the browser keeps the outcome for the next time.
+async function GA_unpack(index, blobs, read, show, bar) {
+  const ids = index.packed, sizes = ids.map(i => index.sizes[i]), total = sizes.reduce((a, b) => a + b, 0);
+  const ask = r => new Promise((f, j) => { r.onsuccess = () => f(r.result); r.onerror = r.onblocked = () => j(r.error); });
+  let db, all;
+  try {
+    const r = indexedDB.open('grand-archiver-unpacked', 1); r.onupgradeneeded = () => { r.result.createObjectStore('files'); r.result.createObjectStore('used'); };
+    db = await Promise.race([ask(r), new Promise(f => setTimeout(f, 3000))]);
+    const b = db && await ask(db.transaction('files').objectStore('files').get(index.key)); if (b && b.size == total) all = new Uint8Array(await b.arrayBuffer());
+  } catch {}
+  if (!all) {
+    show.textContent = 'Unpacking. The next time will be quicker.'; const from = performance.now();
+    const packs = []; for (let i = 0; i < index.packs; i++) packs.push(read('p' + i));
+    const wasm = await new Response(new Blob([read('wasm')]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+    const parts = await Vellum.unpack(packs, wasm, x => bar.style.width = x * 100 + '%');
+    all = new Uint8Array(total); let at = 0; for (const p of parts) { all.set(p, at); at += p.length; }
+    if (at != total) throw Error('it is damaged');
+    // Kept up to 400 MB, the oldest going first.
+    if (db && performance.now() - from > 1500 && total < 2e8) try {
+      const t = db.transaction(['files', 'used'], 'readwrite'), files = t.objectStore('files'), used = t.objectStore('used'), keys = await ask(used.getAllKeys()), list = (await ask(used.getAll())).map((u, i) => ({...u, key: keys[i]})).sort((a, b) => b.when - a.when);
+      let sum = total; for (const x of list) if ((sum += x.size) > 4e8) { files.delete(x.key); used.delete(x.key); }
+      files.put(new Blob([all]), index.key); used.put({when: Date.now(), size: total}, index.key);
+    } catch (e) { console.warn(e); }
+  }
+  let at = 0; ids.forEach((id, i) => { blobs[id] = all.slice(at, at += sizes[i]); });
+}
+
 async function GA_boot() {
   const $ = id => document.getElementById(id), show = $('ga-say'), bar = document.querySelector('#ga-bar i');
   try {
@@ -624,17 +651,19 @@ async function GA_boot() {
       for (let i = 0; i < t.length; i++) { let c = chars[t.charCodeAt(i)]; if (c == 27) c = chars[t.charCodeAt(++i)] - 64; out[n++] = c; }
       return out.subarray(0, n);
     };
-    const index = JSON.parse($('ga-index').textContent), n = index.sizes.length, blobs = Array(n);
+    const index = JSON.parse($('ga-index').textContent), n = index.sizes.length, blobs = Array(n), inside = new Set(index.packed);
     let done = 0, next = 0;
     const unpack = async i => {
-      const size = index.sizes[i]; let b = read(i);
+      if (inside.has(i)) return;
+      const size = index.sizes[i]; let b = await read(i);
       if (size > 0) {
         const out = new Uint8Array(size), r = new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader(); let at = 0;
         for (;;) { const x = await r.read(); if (x.done) break; out.set(x.value, at); at += x.value.length; } b = out;
       }
-      blobs[i] = b; bar.style.width = ++done / n * 100 + '%';
+      blobs[i] = b; if (!index.packs) bar.style.width = ++done / n * 100 + '%';
     };
     await Promise.all(Array.from({length: 8}, async () => { while (next < n) await unpack(next++); }));
+    if (index.packs) await GA_unpack(index, blobs, read, show, bar);
     const A = GA_archive(index, blobs);
     A.src = [GA_archive, GA_install, GA_run, GA_threads].map(String).join('\n') + '\nglobalThis.GA_archive=GA_archive;globalThis.GA_install=GA_install;globalThis.GA_run=GA_run;globalThis.GA_threads=GA_threads;';
     GA_threads(A, globalThis);

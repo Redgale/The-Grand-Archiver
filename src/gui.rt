@@ -165,6 +165,7 @@ fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
     set.live = j.get("live").bool();
     set.minify = j.get("minify").bool();
     for k in j.get("skip").arr() { if crate::skip::KINDS.contains(&k.str()) { set.skip.push(k.str().to_string()); } }
+    set.compress = match j.get("compress").str() { "smaller" => 1, "smallest" => 2, _ => 0 };
     set.threads = match j.get("threads").str() { "on" => "on", "off" => "off", _ => "auto" }.to_string();
     // Only a browser that was found may be started from here.
     let wanted = j.get("browser").str().to_string();

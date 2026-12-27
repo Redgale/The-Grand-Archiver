@@ -4,7 +4,7 @@ const s = await serve(), url = `http://localhost:${s.port}/`; let bad = 0;
 const b = await launch(), live = await b.newPage();
 await live.goto(url); await live.waitForFunction('window.DONE', null, {timeout: 20000}).catch(() => console.log('LIVE NOT DONE'));
 const want = await live.evaluate('R'); await live.close();
-console.log((await archive(url, 'basic.html', '--scope', 'host', '--wait', '10')).trim());
+console.log((await archive(url, 'basic.html', '--scope', 'host', '--wait', '10', ...(process.env.ARGS ? process.env.ARGS.split(' ') : []))).trim());
 const before = s.log.length;
 const p = await b.newPage(), seen = watch(p);
 await p.goto(file('basic.html')); await p.waitForFunction('window.DONE', null, {timeout: 20000}).catch(() => { console.log('ARCHIVE NOT DONE'); bad++; });
