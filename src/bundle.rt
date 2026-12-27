@@ -190,17 +190,28 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
     }
     if left > 0 { say(progress, &format!("Left out {} files ({})", left, set.skip.join(", "))); }
     say(progress, &format!("Packing {} files", files.len()));
+    let mut list: Vec<(String, String)> = Vec::new();
+    for p in &pages { list.push((p.url.clone(), p.title.clone())); }
+    emit(Contents { files, kinds, entries, pages: list, isolated, agent }, set, progress, path)
+}
+
+/// All that goes into an archive. `kinds` tells what each file is; `entries` are the addresses, as the index has them.
+#[derive(Drop)]
+struct Contents { files: Vec<Vec<u8>>, kinds: Vec<Kind>, entries: Vec<J>, pages: Vec<(String, String)>, isolated: bool, agent: String }
+
+fn emit(what: Contents, set: &Settings, progress: &Shared, path: &str) -> Result<u64, String> {
+    let Contents { files, kinds, entries, pages, isolated, agent } = what;
     let blobs = pack_all(files);
     let (order, packs) = if set.compress > 0 { squeeze(&blobs, &kinds, if set.compress > 1 { Level::Best } else { Level::Fast }, progress) } else { (Vec::new(), Vec::new()) };
     let inside: std::collections::HashSet<usize> = order.iter().copied().collect();
     let mut sizes: Vec<J> = Vec::new();
     for b in &blobs { sizes.push(J::Num(if b.deflated { b.raw.len() as f64 } else { -(b.raw.len() as f64) })); }
     let mut list: Vec<J> = Vec::new();
-    for p in &pages { list.push(json::obj(vec![("u", json::s(&p.url)), ("t", json::s(&p.title))])); }
+    for p in &pages { list.push(json::obj(vec![("u", json::s(&p.0)), ("t", json::s(&p.1))])); }
     let mut key = String::new(); for p in &packs { key.push_str(&format!("{:x}", codec::hash(p))); }
     let key = format!("{:x}", codec::hash(key.as_bytes()));
-    let id = format!("{:x}", codec::hash(format!("{}{}", pages[0].url, agent).as_bytes()));
-    let title = if pages[0].title.is_empty() { pages[0].url.clone() } else { pages[0].title.clone() };
+    let id = format!("{:x}", codec::hash(format!("{}{}", pages[0].0, agent).as_bytes()));
+    let title = if pages[0].1.is_empty() { pages[0].0.clone() } else { pages[0].1.clone() };
     let index = json::obj(vec![
         ("v", json::n(1)), ("id", json::s(&id)), ("pages", J::Arr(list)), ("isolated", J::Bool(isolated)), ("threads", json::s(&set.threads)),
         ("live", J::Bool(set.live)), ("links", J::Bool(set.keep_links)), ("snapshot", J::Bool(set.snapshot)), ("agent", json::s(&agent)), ("sizes", J::Arr(sizes)), ("packed", J::Arr(order.iter().map(|i| json::n(*i)).collect())), ("packs", json::n(packs.len())), ("key", json::s(&key)), ("res", J::Arr(entries)),
@@ -246,6 +257,105 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
     std::fs::rename(&part, path).map_err(|e| format!("can't write {}: {}", path, e))?;
     let size = match std::fs::metadata(path) { Ok(m) => m.len(), Err(_) => 0 };
     Ok(size)
+}
+
+/// The bytes of one part of an archive, by its id.
+fn part(d: &[u8], id: &str) -> Option<Vec<u8>> {
+    let open = format!("<script type=\"text/plain\" id=\"ga-{}\"", id);
+    let at = find(d, open.as_bytes(), 0)? + open.len();
+    let from = find(d, b">", at)? + 1;
+    let to = find(d, b"<", from)?;
+    let body = &d[from..to];
+    if from - at == 1 { return Some(codec::unb64(&String::from_utf8_lossy(body))); }
+    let mut o = Vec::with_capacity(body.len()); let mut i = 0;
+    while i < body.len() { if body[i] == 27 && i + 1 < body.len() { i += 1; o.push(body[i].wrapping_sub(64)); } else { o.push(body[i]); } i += 1; }
+    Some(o)
+}
+
+fn find(d: &[u8], what: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + what.len() <= d.len() {
+        match d[i..].iter().position(|c| *c == what[0]) { Some(k) => i += k, None => return None }
+        if d[i..].starts_with(what) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// Reads an archive back, and the settings that it was made with.
+fn load(path: &str, set: &mut Settings) -> Result<Contents, String> {
+    let d = std::fs::read(path).map_err(|e| format!("can't read {}: {}", path, e))?;
+    let bad = || format!("{} isn't an archive of this app, or is damaged", path);
+    let from = find(&d, b"id=\"ga-index\">", 0).ok_or_else(bad)? + 14;
+    let to = find(&d, b"</script>", from).ok_or_else(bad)?;
+    let index = json::parse(&d[from..to])?;
+    set.threads = index.get("threads").str().to_string(); set.live = index.get("live").bool(); set.keep_links = index.get("links").bool(); set.snapshot = index.get("snapshot").bool();
+    let sizes = index.get("sizes").arr();
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..sizes.len() { files.push(Vec::new()); }
+    let packed: Vec<usize> = index.get("packed").arr().iter().map(|x| x.num() as usize).collect();
+    let mut all: Vec<u8> = Vec::new();
+    let mut jobs = Vec::new();
+    for i in 0..index.get("packs").num() as usize {
+        let p = part(&d, &format!("p{}", i)).ok_or_else(bad)?;
+        jobs.push(std::thread::spawn(move || vellum::unpack(&p)));
+    }
+    for j in jobs { match j.join() { Some(x) => all.extend_from_slice(&x), None => return Err(bad()) } }
+    let mut at = 0;
+    for i in &packed {
+        let n = match sizes.get(*i) { Some(x) => x.num().abs() as usize, None => return Err(bad()) };
+        if at + n > all.len() { return Err(bad()); }
+        files[*i] = all[at..at + n].to_vec(); at += n;
+    }
+    let inside: std::collections::HashSet<usize> = packed.iter().copied().collect();
+    for i in 0..sizes.len() {
+        if inside.contains(&i) { continue; }
+        let b = part(&d, &i.to_string()).ok_or_else(bad)?;
+        let size = sizes[i].num();
+        files[i] = if size > 0.0 { codec::inflate(&b, size as usize).ok_or_else(bad)? } else { b };
+    }
+    let mut kinds = Vec::new(); for f in &files { kinds.push(Kind::of(f)); }
+    let entries = index.get("res").arr().to_vec();
+    for e in &entries {
+        let b = match e.get("b") { J::Num(b) => *b as usize, _ => continue };
+        if b >= kinds.len() { return Err(bad()); }
+        let t = e.get("t").str();
+        match e.get("d").num() as usize { 1 => kinds[b] = Kind::Page, 2 => kinds[b] = Kind::Script, 3 => kinds[b] = Kind::Style, _ => if t.contains("svg") { kinds[b] = Kind::Page } else if t.contains("json") { kinds[b] = Kind::Json } }
+    }
+    let mut pages = Vec::new(); for p in index.get("pages").arr() { pages.push((p.get("u").str().to_string(), p.get("t").str().to_string())); }
+    if pages.is_empty() { return Err(bad()); }
+    Ok(Contents { files, kinds, entries, pages, isolated: index.get("isolated").bool(), agent: index.get("agent").str().to_string() })
+}
+
+/// Writes an archive anew, with other compression, or with this version of the app's code.
+pub fn repack(from: &str, set: &mut Settings, progress: &Shared, to: &str) -> Result<u64, String> {
+    let c = load(from, set)?;
+    emit(c, set, progress, to)
+}
+
+/// Takes the files out of an archive, into folders named like their addresses.
+pub fn extract(from: &str, to: &str) -> Result<usize, String> {
+    let mut set = Settings::new("");
+    let c = load(from, &mut set)?;
+    let mut n = 0; let mut used = std::collections::HashSet::new();
+    for e in &c.entries {
+        let b = match e.get("b") { J::Num(b) => *b as usize, _ => continue };
+        let u = match urls::parse(e.get("u").str()) { Some(u) => u, None => continue };
+        // No part of an address may lead out of the folder, or be a name that a system refuses.
+        let clean = |t: &str| -> String { let mut o: String = t.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '+' | '=' | ',' | '@' | ' ') { c } else { '_' }).take(120).collect(); while o.ends_with('.') || o.ends_with(' ') { o.pop(); } let stem = o.split('.').next().unwrap_or("").to_ascii_lowercase(); if o.is_empty() || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) { o.insert(0, '_'); } o };
+        let mut dir = std::path::PathBuf::from(to); dir.push(clean(&u.host));
+        let parts: Vec<&str> = u.path.split('/').filter(|p| !p.is_empty()).collect();
+        let last = if u.path.ends_with('/') || parts.is_empty() { "index.html".to_string() } else { clean(parts[parts.len() - 1]) };
+        let deep = if u.path.ends_with('/') { parts.len() } else { parts.len().saturating_sub(1) };
+        for p in &parts[..deep] { dir.push(clean(p)); }
+        if std::fs::create_dir_all(&dir).is_err() { dir = std::path::PathBuf::from(to); dir.push("_"); std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {}", dir.display(), e))?; }
+        let mut name = last.clone(); let mut k = 2;
+        while used.contains(&dir.join(&name).to_string_lossy().to_lowercase()) || dir.join(&name).is_dir() { name = format!("{}-{}", k, last); k += 1; }
+        used.insert(dir.join(&name).to_string_lossy().to_lowercase());
+        std::fs::write(dir.join(&name), &c.files[b]).map_err(|e| format!("can't write {}: {}", name, e))?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Writes what isn't ASCII as JSON or HTML escapes, so that the page's encoding doesn't matter.

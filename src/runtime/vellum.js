@@ -13,6 +13,7 @@ const Vellum = {
         const at = m.room(data.length); new Uint8Array(m.memory.buffer).set(data, at);
         const size = m.open(); if (size < 0) throw Error('not packed by Vellum, or damaged');
         for (let n = 0, was = -1; n < size;) { n = m.run(16384); if (n == was) throw Error('damaged'); was = n; postMessage({id, n}); }
+        if (!m.good()) throw Error('damaged');
         const out = new Uint8Array(m.memory.buffer, m.at(), size).slice();
         postMessage({id, out}, [out.buffer]);
       } catch (x) { postMessage({id, error: String(x && x.message || x)}); }

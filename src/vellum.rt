@@ -56,7 +56,10 @@ fn read(d: &[u8], i: &mut usize) -> Option<usize> {
     loop { let b = *d.get(*i)?; *i += 1; if shift > 35 { return None; } v |= ((b & 127) as usize) << shift; shift += 7; if b < 128 { return Some(v); } }
 }
 
-/// Packs a file. The result starts with a byte for how it was done, and its size.
+fn check(d: &[u8]) -> u32 { let mut h = 0x9E37_79B1u32; for c in d { h = (h ^ *c as u32).wrapping_mul(0x0100_0193).rotate_left(5); } h }
+fn sum(d: &[u8], i: &mut usize) -> Option<u32> { let b = d.get(*i..*i + 4)?; *i += 4; Some(b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16 | (b[3] as u32) << 24) }
+
+/// Packs a file. The result starts with a byte for how it was done, its size, and a checksum.
 pub fn pack(d: &[u8], kind: Kind, level: Level) -> Vec<u8> { pack_part(d, kind, level, 0) }
 
 /// Packs a piece from the middle of a WebAssembly module that starts at a function, with `left` bytes left of the code section.
@@ -64,8 +67,9 @@ pub fn pack_part(d: &[u8], kind: Kind, level: Level, left: usize) -> Vec<u8> {
     let mut out = vec![kind as u8 | (level as u8) << 4];
     if left > 0 { out[0] |= 8; number(&mut out, left); }
     number(&mut out, d.len());
+    out.extend_from_slice(&check(d).to_le_bytes());
     let packed = model::pack(d, &plans(kind as u8, level as u8), bits(d.len()), left);
-    if packed.len() >= d.len() { out = vec![15]; number(&mut out, d.len()); out.extend_from_slice(d); } else { out.extend_from_slice(&packed); }
+    if packed.len() >= d.len() { out = vec![15]; number(&mut out, d.len()); out.extend_from_slice(&check(d).to_le_bytes()); out.extend_from_slice(d); } else { out.extend_from_slice(&packed); }
     out
 }
 
@@ -90,20 +94,22 @@ pub fn cuts(d: &[u8], kind: Kind, most: usize) -> Vec<(usize, usize)> {
 
 /// Unpacks bit by bit, so that a page can show how far it is.
 #[derive(Drop)]
-pub struct Unpacker { size: usize, coder: Option<Coder>, stored: Vec<u8> }
+pub struct Unpacker { size: usize, sum: u32, coder: Option<Coder>, stored: Vec<u8> }
 
 impl Unpacker {
     pub fn new(d: Vec<u8>) -> Option<Unpacker> {
         let how = *d.first()?; let mut i = 1;
-        if how == 15 { let size = read(&d, &mut i)?; let s = d.get(i..i + size)?.to_vec(); return Some(Unpacker { size, coder: None, stored: s }); }
+        if how == 15 { let size = read(&d, &mut i)?; let sum = sum(&d, &mut i)?; let s = d.get(i..i + size)?.to_vec(); return Some(Unpacker { size, sum, coder: None, stored: s }); }
         if how & 7 > 5 || how >> 4 > 1 { return None; }
         let left = if how & 8 != 0 { read(&d, &mut i)? } else { 0 };
-        let size = read(&d, &mut i)?;
-        Some(Unpacker { size, coder: Some(Coder::new(d, i, size, plans(how & 7, how >> 4), bits(size), left)), stored: Vec::new() })
+        let size = read(&d, &mut i)?; let sum = sum(&d, &mut i)?;
+        Some(Unpacker { size, sum, coder: Some(Coder::new(d, i, size, plans(how & 7, how >> 4), bits(size), left)), stored: Vec::new() })
     }
     pub fn size(&self) -> usize { self.size }
+    /// Whether all of it is there and as it was.
+    pub fn good(&self) -> bool { self.done().len() == self.size && check(self.done()) == self.sum }
     pub fn run(&mut self, more: usize) { if let Some(c) = &mut self.coder { let to = c.done().len().saturating_add(more).min(self.size); c.run(to); } }
     pub fn done(&self) -> &[u8] { match &self.coder { Some(c) => c.done(), None => &self.stored } }
 }
 
-pub fn unpack(d: &[u8]) -> Option<Vec<u8>> { let mut u = Unpacker::new(d.to_vec())?; u.run(usize::MAX); Some(u.done().to_vec()) }
+pub fn unpack(d: &[u8]) -> Option<Vec<u8>> { let mut u = Unpacker::new(d.to_vec())?; u.run(usize::MAX); if u.good() { Some(u.done().to_vec()) } else { None } }

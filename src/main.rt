@@ -24,6 +24,8 @@ const HELP: &str = "The Grand Archiver
   grand-archiver                       open the app
   grand-archiver URL [OPTION]...       archive from the command line
 
+  grand-archiver repack FILE [-o FILE] [--compress LEVEL] [--base64]    write an archive anew, without visiting the site
+  grand-archiver extract FILE FOLDER     take the files out of an archive
   grand-archiver serve FILE            serve an archive with real threads allowed, instead of imaginary ones
 
   -o, --out FILE       where to write it (default: a name from the address, here)
@@ -83,7 +85,7 @@ fn command(args: &[String]) -> Result<(), String> {
                 }
                 i += 1;
             }
-            "--compress" => { set.compress = match value(i)?.as_str() { "normal" => 0, "smaller" => 1, "smallest" => 2, _ => return Err("--compress is normal, smaller or smallest".to_string()) }; i += 1; }
+            "--compress" => { set.compress = level(&value(i)?)?; i += 1; }
             "--base64" => set.base64 = true,
             "--manual" => set.manual = true,
             "--no-play" => set.play = false,
@@ -126,6 +128,8 @@ fn main() {
         "-h" | "--help" | "help" => { print!("{}", HELP); Ok(()) }
         "js" if args.len() == 3 => rewrite_file(&args[1], &args[2]),
         "pack" | "unpack" if args.len() == 3 => pack_file(first == "pack", &args[1], &args[2]),
+        "repack" if args.len() >= 2 => repack(&args[1..]),
+        "extract" if args.len() == 3 => bundle::extract(&args[1], &args[2]).map(|n| println!("Wrote {} files to {}", n, args[2])),
         "" => gui::run(),
         "serve" if args.len() == 2 => {
             let path = std::path::PathBuf::from(args[1].as_str());
@@ -136,6 +140,26 @@ fn main() {
     };
     if let Err(e) = result { eprintln!("error: {}", e); std::process::exit(1); }
 }
+
+fn repack(args: &[String]) -> Result<(), String> {
+    let mut set = Settings::new(""); let from = args[0].clone(); let mut to = from.clone();
+    let mut i = 1;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1)) {
+            ("--base64", _) => { set.base64 = true; i += 1; continue; }
+            ("-o", Some(v)) => to = v.clone(),
+            ("--compress", Some(v)) => set.compress = level(v)?,
+            (a, _) => return Err(format!("repack knows no {}", a)),
+        }
+        i += 2;
+    }
+    let was = std::fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
+    let size = bundle::repack(&from, &mut set, &Arc::new(Mutex::new(Progress::new())), &to)?;
+    println!("Wrote {} ({:.1} MB, was {:.1} MB)", to, size as f64 / 1048576.0, was as f64 / 1048576.0);
+    Ok(())
+}
+
+fn level(name: &str) -> Result<u8, String> { match name { "normal" => Ok(0), "smaller" => Ok(1), "smallest" => Ok(2), _ => Err("--compress is normal, smaller or smallest".to_string()) } }
 
 /// `pack IN OUT` and `unpack IN OUT`, for tests.
 fn pack_file(pack: bool, from: &str, to: &str) -> Result<(), String> {
