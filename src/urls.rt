@@ -1,0 +1,108 @@
+//! The parts of URL handling that the crawler and the bundler need.
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Url { pub scheme: String, pub host: String, pub path: String, pub query: String, pub hash: String }
+
+pub fn parse(text: &str) -> Option<Url> {
+    let text = text.trim();
+    let at = text.find("://")?;
+    let scheme = text[..at].to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" { return None; }
+    let rest = &text[at + 3..];
+    let (rest, hash) = match rest.find('#') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "") };
+    let (rest, query) = match rest.find('?') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "") };
+    let (host, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+    let host = match host.rfind('@') { Some(i) => &host[i + 1..], None => host };
+    let mut host = host.to_ascii_lowercase();
+    if scheme == "https" && host.ends_with(":443") { host.truncate(host.len() - 4); }
+    if scheme == "http" && host.ends_with(":80") { host.truncate(host.len() - 3); }
+    if host.is_empty() { return None; }
+    Some(Url { scheme, host, path: dots(path), query: query.to_string(), hash: hash.to_string() })
+}
+
+fn dots(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let parts: Vec<&str> = path.split('/').collect();
+    let count = parts.len();
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == count;
+        if *part == "." { if last { out.push(""); } }
+        else if *part == ".." { if out.len() > 1 { let _ = out.pop(); } if last { out.push(""); } }
+        else { out.push(*part); }
+    }
+    let joined = out.join("/");
+    if joined.starts_with('/') { joined } else { format!("/{}", joined) }
+}
+
+impl Url {
+    pub fn text(&self) -> String { format!("{}{}", self.bare(), self.hash) }
+    /// Without the fragment, which never reaches a server.
+    pub fn bare(&self) -> String { format!("{}://{}{}{}", self.scheme, self.host, self.path, self.query) }
+    pub fn name(&self) -> &str { match self.host.find(':') { Some(i) => &self.host[..i], None => &self.host } }
+}
+
+pub fn has_scheme(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b':' { return i > 0; }
+        if !(c.is_ascii_alphabetic() || (i > 0 && (c.is_ascii_digit() || c == b'+' || c == b'-' || c == b'.'))) { return false; }
+        i += 1;
+    }
+    false
+}
+
+/// Resolves a reference against a base. `None` for `data:`, `blob:`, `javascript:` and the like.
+pub fn join(base: &str, link: &str) -> Option<String> {
+    let link = link.trim();
+    let clean: String = link.chars().filter(|c| *c != '\n' && *c != '\r' && *c != '\t').collect();
+    let link = clean.replace(' ', "%20");
+    if has_scheme(&link) { return parse(&link).map(|u| u.text()); }
+    let b = parse(base)?;
+    let full = if link.starts_with("//") { format!("{}:{}", b.scheme, link) }
+        else if link.starts_with('/') { format!("{}://{}{}", b.scheme, b.host, link) }
+        else if link.starts_with('?') { format!("{}://{}{}{}", b.scheme, b.host, b.path, link) }
+        else if link.starts_with('#') { format!("{}{}", b.bare(), link) }
+        else if link.is_empty() { b.bare() }
+        else {
+            let folder = match b.path.rfind('/') { Some(i) => &b.path[..i + 1], None => "/" };
+            format!("{}://{}{}{}", b.scheme, b.host, folder, link)
+        };
+    parse(&full).map(|u| u.text())
+}
+
+pub fn strip_hash(text: &str) -> &str { match text.find('#') { Some(i) => &text[..i], None => text } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scope { Page, Path, Host, Site }
+
+/// The last two labels of a host, or three for the likes of `co.uk`.
+pub fn site(host: &str) -> String {
+    let parts: Vec<&str> = host.split('.').collect();
+    let k = parts.len();
+    if k <= 2 || host.bytes().all(|c| c.is_ascii_digit() || c == b'.') { return host.to_string(); }
+    let short = parts[k - 1].len() == 2 && matches!(parts[k - 2], "co" | "com" | "org" | "net" | "ac" | "gov" | "edu" | "ne" | "or");
+    parts[k - if short { 3 } else { 2 }..].join(".")
+}
+
+pub fn in_scope(scope: Scope, start: &Url, u: &Url) -> bool {
+    match scope {
+        Scope::Page => u.bare() == start.bare(),
+        Scope::Host => u.host == start.host,
+        Scope::Site => site(u.name()) == site(start.name()),
+        Scope::Path => {
+            let folder = if start.path.ends_with('/') { start.path.clone() } else { format!("{}/", start.path) };
+            u.host == start.host && (u.path == start.path || u.path.starts_with(folder.as_str()) || format!("{}/", u.path) == start.path)
+        }
+    }
+}
+
+/// Files that a browser would download or show bare; they are assets, not pages to crawl.
+pub fn looks_like_page(u: &Url) -> bool {
+    let last = match u.path.rfind('/') { Some(i) => &u.path[i + 1..], None => "" };
+    let ext = match last.rfind('.') { Some(i) => last[i + 1..].to_ascii_lowercase(), None => return true };
+    !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "ico" | "css" | "js" | "mjs" | "json" | "xml" | "rss" | "atom" | "txt"
+        | "pdf" | "zip" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar" | "tar" | "exe" | "msi" | "dmg" | "deb" | "rpm" | "apk" | "iso" | "jar"
+        | "mp3" | "mp4" | "webm" | "ogg" | "wav" | "flac" | "mov" | "mkv" | "avi" | "woff" | "woff2" | "ttf" | "otf" | "wasm" | "bin" | "epub" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx")
+}

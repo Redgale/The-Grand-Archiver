@@ -1,0 +1,156 @@
+//! Just enough HTTP and WebSocket to talk to a browser on this computer.
+
+use crate::codec;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub fn random() -> u64 {
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) { Ok(d) => d.as_nanos() as u64, Err(_) => 1 };
+    let mut b = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") { let _ = f.read_exact(&mut b); }
+    let here = &b as *const [u8; 8] as *const u8 as usize as u64; // where the system placed this process
+    let mut v = now ^ u64::from_le_bytes(b) ^ here.rotate_left(32) ^ (std::process::id() as u64).rotate_left(48);
+    v = (v ^ v >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+    v = (v ^ v >> 27).wrapping_mul(0x94d049bb133111eb);
+    v ^ v >> 31
+}
+
+#[derive(Drop)]
+pub struct WebSocket { stream: TcpStream, buf: Vec<u8>, start: usize, message: Vec<u8> }
+
+impl WebSocket {
+    pub fn connect(port: u16, path: &str) -> Result<WebSocket, String> {
+        let address: std::net::SocketAddr = format!("127.0.0.1:{}", port).parse().map_err(|_| "bad port".to_string())?;
+        let stream = TcpStream::connect(address).map_err(|e| format!("can't reach the browser: {}", e))?;
+        let _ = stream.set_nodelay(true);
+        let mut ws = WebSocket { stream, buf: Vec::new(), start: 0, message: Vec::new() };
+        let key = codec::b64(format!("{:016x}", random()).as_bytes());
+        let ask = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n", path, port, key);
+        ws.stream.write_all(ask.as_bytes()).map_err(|e| format!("{}", e))?;
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = String::from_utf8_lossy(&ws.buf).to_string();
+            if let Some(i) = text.find("\r\n\r\n") {
+                if !text.starts_with("HTTP/1.1 101") { return Err(format!("the browser refused: {}", text.lines().next().unwrap_or(""))); }
+                ws.start = i + 4;
+                return Ok(ws);
+            }
+            if Instant::now() > end { return Err("the browser didn't answer".to_string()); }
+            ws.fill(Duration::from_millis(200))?;
+        }
+    }
+
+    /// Reads what is there, waiting at most this long. `false` if nothing came.
+    fn fill(&mut self, wait: Duration) -> Result<bool, String> {
+        if self.start > 0 && self.start == self.buf.len() { self.buf.clear(); self.start = 0; }
+        else if self.start > 1 << 20 { let rest = self.buf[self.start..].to_vec(); self.buf = rest; self.start = 0; }
+        let _ = self.stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))));
+        let mut chunk = vec![0u8; 1 << 18];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => Err("the browser closed the connection".to_string()),
+            Ok(n) => { self.buf.extend_from_slice(&chunk[..n]); Ok(true) }
+            Err(e) => match e.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => Ok(false),
+                _ => Err(format!("lost the browser: {}", e)),
+            },
+        }
+    }
+
+    fn frame(&mut self, op: u8, data: &[u8]) -> Result<(), String> {
+        let mut f: Vec<u8> = vec![0x80 | op];
+        if data.len() < 126 { f.push(0x80 | data.len() as u8); }
+        else if data.len() < 65536 { f.push(0x80 | 126); f.extend_from_slice(&(data.len() as u16).to_be_bytes()); }
+        else { f.push(0x80 | 127); f.extend_from_slice(&(data.len() as u64).to_be_bytes()); }
+        let mask = (random() as u32).to_le_bytes();
+        f.extend_from_slice(&mask);
+        for (i, b) in data.iter().enumerate() { f.push(*b ^ mask[i & 3]); }
+        self.stream.write_all(&f).map_err(|e| format!("lost the browser: {}", e))
+    }
+
+    pub fn send(&mut self, text: &str) -> Result<(), String> { self.frame(1, text.as_bytes()) }
+
+    /// The next whole message, or `None` once `wait` has passed.
+    pub fn receive(&mut self, wait: Duration) -> Result<Option<Vec<u8>>, String> {
+        let end = Instant::now() + wait;
+        loop {
+            let have = self.buf.len() - self.start;
+            let mut need = 2;
+            if have >= 2 {
+                let b = &self.buf[self.start..];
+                let (op, fin) = (b[0] & 15, b[0] & 128 != 0);
+                let mut len = (b[1] & 127) as usize;
+                let mut head = 2;
+                if len == 126 { head = 4; if have >= 4 { len = (b[2] as usize) << 8 | b[3] as usize; } }
+                else if len == 127 { head = 10; if have >= 10 { len = 0; for k in 2..10 { len = len << 8 | b[k] as usize; } } }
+                need = head;
+                if have >= head {
+                    need = head + len;
+                    if have >= need {
+                        let from = self.start + head;
+                        self.start += need;
+                        match op {
+                            0 | 1 | 2 => {
+                                self.message.extend_from_slice(&self.buf[from..from + len]);
+                                if fin { return Ok(Some(std::mem::take(&mut self.message))); }
+                            }
+                            8 => return Err("the browser closed the connection".to_string()),
+                            9 => { let data = self.buf[from..from + len].to_vec(); self.frame(10, &data)?; }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                }
+            }
+            let _ = need;
+            let now = Instant::now();
+            if now >= end && have < 2 { return Ok(None); }
+            let left = if end > now { end - now } else { Duration::from_millis(200) };
+            if !self.fill(left)? && Instant::now() >= end { return Ok(None); }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Request { pub method: String, pub path: String, pub query: String, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
+
+impl Request {
+    pub fn header(&self, name: &str) -> &str {
+        for (k, v) in &self.headers { if k.as_str() == name { return v.as_str(); } }
+        ""
+    }
+}
+
+pub fn read_request(s: &mut TcpStream) -> Option<Request> {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 16384];
+    loop {
+        let mut end = None;
+        for i in 0..buf.len() { if buf[i..].starts_with(b"\r\n\r\n") { end = Some(i); break; } }
+        if let Some(end) = end {
+            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+            let mut lines = head.split("\r\n");
+            let first: Vec<&str> = lines.next()?.split(' ').collect();
+            if first.len() < 2 { return None; }
+            let mut headers = Vec::new();
+            for line in lines { if let Some(i) = line.find(':') { headers.push((line[..i].to_ascii_lowercase(), line[i + 1..].trim().to_string())); } }
+            let (path, query) = match first[1].find('?') { Some(i) => (&first[1][..i], &first[1][i + 1..]), None => (first[1], "") };
+            let mut r = Request { method: first[0].to_string(), path: path.to_string(), query: query.to_string(), headers, body: buf[end + 4..].to_vec() };
+            let len: usize = r.header("content-length").parse().unwrap_or(0);
+            if len > 1 << 20 { return None; }
+            while r.body.len() < len {
+                match s.read(&mut chunk) { Ok(n) if n > 0 => r.body.extend_from_slice(&chunk[..n]), _ => return None }
+            }
+            return Some(r);
+        }
+        if buf.len() > 65536 { return None; }
+        match s.read(&mut chunk) { Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]), _ => return None }
+    }
+}
+
+pub fn respond(s: &mut TcpStream, status: &str, kind: &str, extra: &str, body: &[u8]) {
+    let head = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{}\r\n", status, kind, body.len(), extra);
+    if s.write_all(head.as_bytes()).is_ok() { let _ = s.write_all(body); }
+    let _ = s.flush();
+}

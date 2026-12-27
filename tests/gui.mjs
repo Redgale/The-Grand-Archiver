@@ -1,0 +1,19 @@
+// Drives the app's window as a person would, against the test site.
+import fs from 'fs'; import os from 'os'; import http from 'http'; import {spawn} from 'child_process'; import {pathToFileURL} from 'url'; import {serve} from './site.mjs'; import {bin, out, launch} from './lib.mjs';
+const home = fs.mkdtempSync(os.tmpdir() + '/ga-gui-'), s = await serve(), b = await launch(); let bad = 0; const ok = (n, v) => { if (v !== true) bad++; console.log(v === true ? 'ok  ' : 'FAIL', n, v === true ? '' : v); };
+const app = spawn(bin, [], {env: {...process.env, GRAND_ARCHIVER_NO_WINDOW: '1', XDG_DATA_HOME: home + '/data', GRAND_ARCHIVER_BROWSER: process.env.CHROME || ''}}); const url = await new Promise(r => app.stdout.on('data', d => r(String(d).trim())));
+const u = new URL(url), raw = (path, headers, method = 'POST') => new Promise(r => { const q = http.request({host: '127.0.0.1', port: u.port, path, method, headers}, x => { x.resume(); r(x.statusCode); }); q.on('error', e => r(e.code)); q.end('{}'); });
+ok('no token, no entry', await raw('/api/library', {}) == 403); ok('wrong token', await raw('/api/library', {'x-token': 'x'}) == 403); ok('other host name', await raw('/', {host: 'evil.test:' + u.port}, 'GET') == 403);
+const p = await b.newPage({viewport: {width: 1080, height: 800}, bypassCSP: true}), errors = []; p.on('pageerror', e => errors.push(e.message));
+await p.goto(url); await p.waitForFunction('document.getElementById("browser").options.length > 0'); ok('token leaves the address', !p.url().includes('t='));
+await p.click('summary'); await p.fill('#folder', home + '/Säved here'); await p.check('[name=skip][value=images]'); await p.screenshot({path: out + 'gui-form.png', fullPage: true}); await p.click('summary');
+await p.fill('#url', `http://localhost:${s.port}/page2.html`); await p.click('text=This page'); await p.click('#go');
+await p.waitForFunction('document.getElementById("status").textContent == "Done"', null, {timeout: 60000}).catch(async () => ok('finishes', await p.textContent('#job')));
+await p.waitForSelector('.item', {timeout: 5000}).catch(() => 0); ok('listed', (await p.textContent('.item b').catch(() => '')) == 'Second' || await p.textContent('#list'));
+await p.screenshot({path: out + 'gui-done.png'});
+ok('skip is passed on', /\(images\)/.test(await p.textContent('#log')) || await p.textContent('#log')); const files = fs.readdirSync(home + '/Säved here'); ok('one file', files.length == 1 || files.join());
+const a = await b.newPage(); await a.goto(pathToFileURL(home + '/Säved here/' + files[0]).href); ok('it opens', await a.waitForSelector('#p2', {timeout: 5000}).then(() => true, () => false));
+await p.fill('#url', 'http://localhost:1/none'); await p.click('#go'); await p.waitForFunction('/work/.test(document.getElementById("status").textContent)', null, {timeout: 30000}).then(() => ok('failure is told', true), () => ok('failure is told', false)); console.log('    ', (await p.textContent('#log')).trim().split('\n').pop());
+await p.fill('#url', `http://localhost:${s.port}/`); await p.click('text=Whole site'); await p.click('#go'); await p.waitForSelector('#cancel:not([hidden])'); await p.waitForTimeout(1500); await p.click('#cancel'); ok('cancel', await p.waitForFunction('document.getElementById("status").textContent == "Cancelled"', null, {timeout: 15000}).then(() => true, () => p.textContent('#job')));
+ok('nothing half-written', fs.readdirSync(home + '/Säved here').length == 1); await p.setViewportSize({width: 480, height: 900}); await p.screenshot({path: out + 'gui-narrow.png'}); ok('no sideways scroll', await p.evaluate('document.documentElement.scrollWidth <= innerWidth'));
+ok('no page errors', errors.length == 0 || errors.join()); app.kill(); await b.close(); s.close(); fs.rmSync(home, {recursive: true}); console.log(bad ? bad + ' PROBLEMS' : 'gui all right'); process.exit(bad ? 1 : 0);

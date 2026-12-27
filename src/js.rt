@@ -1,0 +1,444 @@
+//! Rewrites JavaScript so that it can run away from its site, and drops comments and needless space.
+//!
+//! `location` can't be replaced from JavaScript, so scripts get to see another name instead:
+//!   location            ->  __ga_location       (a global; if the script declares its own `location`, that is renamed alike)
+//!   x.location          ->  x.__ga_location     (an accessor on Object.prototype, which reads `location` of anything but a window or a document)
+//!   window[name]        ->  window[__ga_key(name)]   (which turns 'location' into '__ga_location')
+//!   eval(text)          ->  eval(__ga_code(text))    (and `eval` as a value becomes __ga_eval)
+//!   x.postMessage(..)   ->  x.__ga_pm(__ga_self).postMessage(..)
+//!   import("u")         ->  __ga_import("BASE", "u")
+//!   import.meta.url     ->  "BASE"
+//!   from "./x.js"       ->  from "https://site/x.js"   (an import map leads from there into the archive)
+//!
+//! With an empty base nothing is renamed, and only space goes.
+//!
+//! It is a lexer with just enough context to tell a regular expression from a division and an object from a block.
+
+use crate::json;
+use crate::urls;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum T { None, Ident, Keyword, Number, Text, Regex, Punct, Template }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum B { Block, Func, Object, Class, Names, Paren, HeadParen, Square, Template }
+
+#[derive(Clone, Copy)]
+struct Level { kind: B, asks: u32, class_next: bool, func_next: bool }
+
+#[derive(Drop)]
+pub struct Out { pub code: String, pub module: bool, pub imports: Vec<String> }
+
+fn starts_name(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 128 || c == b'\\' }
+fn in_name(c: u8) -> bool { starts_name(c) || c.is_ascii_digit() }
+
+fn is_keyword(w: &str) -> bool {
+    matches!(w, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "throw" | "new" | "instanceof" | "do" | "else" | "yield" | "await"
+        | "if" | "while" | "for" | "with" | "var" | "let" | "const" | "function" | "class" | "extends" | "default" | "import" | "export" | "try" | "finally" | "catch" | "switch")
+}
+
+#[derive(Drop)]
+struct Lexer<'a> {
+    s: &'a [u8],
+    i: usize,
+    out: Vec<u8>,
+    done: usize,          // what is copied so far
+    stack: Vec<Level>,
+    t: T,                 // the last token
+    from: usize,
+    to: usize,
+    before: T,            // the one before it
+    before_from: usize,
+    before_to: usize,
+    closed: B,            // what the last closing bracket closed
+    head: bool,           // the last word was one of `if (`, `while (`, `for (`, `with (`
+    base: &'a str,
+    minify: bool,
+    module: bool,
+    imports: Vec<String>,
+    names: bool,          // inside `import .. from` or `export .. from`
+    exporting: bool,
+    ternary_colon: bool,
+    keys: Vec<usize>,     // how deep the brackets of `window[..]` are that are open
+    keyed: usize,         // where the last of these ended
+}
+
+pub fn rewrite(source: &str, base: &str, minify: bool) -> Out {
+    let mut lx = Lexer {
+        s: source.as_bytes(), i: 0, out: Vec::with_capacity(source.len() + source.len() / 16), done: 0,
+        stack: vec![Level { kind: B::Block, asks: 0, class_next: false, func_next: false }],
+        t: T::None, from: 0, to: 0, before: T::None, before_from: 0, before_to: 0, closed: B::Block, head: false,
+        base, minify, module: false, imports: Vec::new(), names: false, exporting: false, ternary_colon: false, keys: Vec::new(), keyed: 0,
+    };
+    if source.starts_with('\u{FEFF}') { lx.i = 3; lx.done = 3; }
+    if lx.s[lx.i..].starts_with(b"#!") { while lx.i < lx.s.len() && lx.s[lx.i] != b'\n' { lx.i += 1; } }
+    lx.run();
+    lx.copy_to(source.len());
+    let Lexer { out, module, imports, .. } = lx;
+    match String::from_utf8(out) {
+        Ok(code) => Out { code, module, imports },
+        Err(_) => Out { code: source.to_string(), module, imports },
+    }
+}
+
+impl<'a> Lexer<'a> {
+    fn at(&self, i: usize) -> u8 { if i < self.s.len() { self.s[i] } else { 0 } }
+    fn copy_to(&mut self, to: usize) { if to > self.done { self.out.extend_from_slice(&self.s[self.done..to]); self.done = to; } }
+    fn swap(&mut self, from: usize, to: usize, with: &str) { self.copy_to(from); self.out.extend_from_slice(with.as_bytes()); self.done = to; }
+    fn last(&self) -> &[u8] { &self.s[self.from..self.to] }
+    fn last_is(&self, w: &str) -> bool { self.t != T::None && self.last() == w.as_bytes() }
+    fn top(&self) -> Level { self.stack[self.stack.len() - 1] }
+    fn token(&mut self, t: T, from: usize, to: usize) {
+        self.before = self.t; self.before_from = self.from; self.before_to = self.to;
+        self.t = t; self.from = from; self.to = to; self.i = to;
+    }
+
+    /// Skips space and comments from `i`, and gives where the next token starts.
+    fn skip(&self, start: usize) -> usize {
+        let s = self.s;
+        let mut i = start;
+        while i < s.len() {
+            let c = s[i];
+            if c == b' ' || (c >= 9 && c <= 13) { i += 1; }
+            else if c == b'/' && self.at(i + 1) == b'/' { while i < s.len() && s[i] != b'\n' { i += 1; } }
+            else if c == b'/' && self.at(i + 1) == b'*' { i += 2; while i < s.len() && !(s[i] == b'*' && self.at(i + 1) == b'/') { i += 1; } i = (i + 2).min(s.len()); }
+            else if c == 0xC2 && self.at(i + 1) == 0xA0 { i += 2; }
+            else if c == 0xEF && self.at(i + 1) == 0xBB && self.at(i + 2) == 0xBF { i += 3; }
+            else { break; }
+        }
+        i
+    }
+
+    /// Handles the space before the next token, squeezing it if asked to.
+    fn space(&mut self) {
+        let from = self.i;
+        let to = self.skip(from);
+        self.i = to;
+        if to == from || !self.minify { return; }
+        let mut newline = false;
+        for k in from..to { if self.s[k] == b'\n' || self.s[k] == b'\r' { newline = true; } }
+        let a = if from > 0 { self.s[from - 1] } else { b';' };
+        let b = self.at(to);
+        let keep = if newline {
+            // A line's end can end a statement, so it goes only where it plainly can't.
+            if matches!(a, b';' | b',' | b'(' | b'[' | b':' | b'?' | b'=' | b'&' | b'|') && self.t == T::Punct { "" } else if b == 0 { "" } else { "\n" }
+        } else if in_name(a) && in_name(b) { " " }
+        else if (self.t == T::Punct && matches!(a, b'+' | b'-' | b'/' | b'<' | b'!' | b'&' | b'|' | b'*' | b'?' | b'=' | b'>') && matches!(b, b'+' | b'-' | b'/' | b'!' | b'&' | b'|' | b'*' | b'?' | b'=' | b'>' | b'.')) { " " }
+        else if (a.is_ascii_digit() && b == b'.') || self.t == T::Regex || b == b'#' || (a == b'.' && b.is_ascii_digit()) || (self.t == T::Number && in_name(b)) { " " }
+        else if (a == b'/' || b == b'/') && self.t != T::Ident { " " }
+        else { "" };
+        self.swap(from, to, keep);
+    }
+
+    fn regex_allowed(&self) -> bool {
+        match self.t {
+            T::None | T::Keyword => true,
+            T::Ident | T::Number | T::Text | T::Regex | T::Template => false,
+            T::Punct => {
+                let l = self.last();
+                if l == b")" { return self.closed == B::HeadParen; }
+                if l == b"]" { return false; }
+                if l == b"}" { return self.closed == B::Block; }
+                if l == b"++" || l == b"--" {
+                    return !(self.before == T::Ident || (self.before == T::Punct && matches!(self.s[self.before_to - 1], b')' | b']')));
+                }
+                true
+            }
+        }
+    }
+
+    fn brace_kind(&self) -> B {
+        let top = self.top();
+        if top.class_next { return B::Class; }
+        match self.t {
+            T::None => B::Block,
+            T::Ident => if self.names { B::Names } else { B::Block },
+            T::Keyword => {
+                let l = self.last();
+                if self.names { return B::Names; }
+                if l == b"do" || l == b"else" || l == b"try" || l == b"finally" || l == b"catch" { B::Block } else { B::Object }
+            }
+            T::Punct => {
+                let l = self.last();
+                if self.names && l == b"," { return B::Names; }
+                if l == b")" && top.func_next { return B::Func; }
+                if l == b")" || l == b";" || l == b"{" || l == b"}" || l == b"=>" { return if l == b"{" && top.kind == B::Template { B::Object } else { B::Block }; }
+                if l == b":" { return if top.kind == B::Block && top.class_next == false && !self.ternary_colon { B::Block } else { B::Object }; }
+                B::Object
+            }
+            _ => B::Block,
+        }
+    }
+
+    fn text(&mut self) {
+        let from = self.i;
+        let q = self.s[from];
+        let mut i = from + 1;
+        while i < self.s.len() && self.s[i] != q { if self.s[i] == b'\\' { i += 1; } else if self.s[i] == b'\n' { break; } i += 1; }
+        let to = (i + 1).min(self.s.len());
+        let inner = String::from_utf8_lossy(&self.s[from + 1..i.min(self.s.len())]).to_string();
+        // window["location"]
+        if !self.base.is_empty() && inner == "location" && self.last_is("[") && self.at(self.skip(to)) == b']' && matches!(self.before, T::Ident) { self.swap(from, to, "\"__ga_location\""); }
+        let is_from = self.names && (self.last_is("from") || self.last_is("import"));
+        if is_from {
+            self.names = false;
+            self.module = true;
+            let relative = inner.starts_with("./") || inner.starts_with("../") || inner.starts_with('/') || urls::has_scheme(&inner);
+            if relative {
+                if let Some(full) = urls::join(self.base, &inner) {
+                    self.swap(from, to, &json::quoted(&full));
+                    self.imports.push(full);
+                }
+            }
+        }
+        self.token(T::Text, from, to);
+    }
+
+    /// From just after a backquote, or after the `}` that ends a `${..}`.
+    fn template(&mut self, from: usize) {
+        let mut i = from;
+        while i < self.s.len() {
+            let c = self.s[i];
+            if c == b'\\' { i += 2; continue; }
+            if c == b'`' { self.token(T::Template, from, i + 1); return; }
+            if c == b'$' && self.at(i + 1) == b'{' {
+                self.token(T::Punct, i + 1, i + 2);
+                self.stack.push(Level { kind: B::Template, asks: 0, class_next: false, func_next: false });
+                return;
+            }
+            i += 1;
+        }
+        let end = self.s.len();
+        self.token(T::Template, from, end);
+    }
+
+    fn regex(&mut self) {
+        let from = self.i;
+        let mut i = from + 1;
+        let mut class = false;
+        while i < self.s.len() && self.s[i] != b'\n' {
+            let c = self.s[i];
+            if c == b'\\' { i += 1; } else if c == b'[' { class = true; } else if c == b']' { class = false; } else if c == b'/' && !class { break; }
+            i += 1;
+        }
+        i += 1;
+        while in_name(self.at(i)) { i += 1; }
+        let to = i.min(self.s.len());
+        self.token(T::Regex, from, to);
+    }
+
+    fn word(&mut self) {
+        let from = self.i;
+        let mut to = from;
+        while to < self.s.len() && in_name(self.s[to]) {
+            if self.s[to] == b'\\' && self.at(to + 1) == b'u' && self.at(to + 2) == b'{' { while to < self.s.len() && self.s[to] != b'}' { to += 1; } }
+            to += 1;
+        }
+        let to = to.min(self.s.len());
+        let w = &self.s[from..to];
+        let member = self.t == T::Punct && (self.last() == b"." || self.last() == b"?.");
+        let next = self.skip(to);
+        let nc = self.at(next);
+        if self.base.is_empty() {}
+        else if w == b"location" { self.location(from, to, member, next); }
+        else if member && w == b"postMessage" && nc == b'(' && !(self.before == T::Ident && &self.s[self.before_from..self.before_to] == b"super") {
+            self.swap(from, to, "__ga_pm(__ga_self).postMessage");
+        }
+        else if member && w == b"eval" && self.before == T::Ident && matches!(&self.s[self.before_from..self.before_to], b"window" | b"self" | b"top" | b"parent" | b"globalThis") { self.swap(from, to, "__ga_eval"); }
+        if member { self.head = false; self.token(T::Ident, from, to); return; }
+        let top = self.top();
+        // Names of members, such as `{ if: 1, class() {} }`, aren't keywords.
+        let key = (top.kind == B::Object && (self.last_is("{") || self.last_is(",")) && (nc == b':' || nc == b'(' || nc == b',' || nc == b'}'))
+            || (top.kind == B::Class && nc == b'(' && !self.last_is("="));
+        let text = std::str::from_utf8(w).unwrap_or("");
+        if w == b"eval" && !key && !self.base.is_empty() && !self.last_is("function") {
+            // Only a call by this very name sees the variables around it, so the call stays and what it is given gets rewritten.
+            if nc == b'(' {
+                self.swap(from, next + 1, "eval(__ga_code(");
+                self.head = false;
+                self.stack.push(Level { kind: B::Paren, asks: 0, class_next: false, func_next: false });
+                self.keys.push(self.stack.len());
+                self.token(T::Punct, next, next + 1);
+                return;
+            }
+            self.swap(from, to, "__ga_eval");
+        }
+        if key || !is_keyword(text) || (text == "of" && self.t != T::Ident && !(self.t == T::Punct && matches!(self.s[self.to - 1], b'}' | b']'))) {
+            self.head = false;
+            self.token(T::Ident, from, to);
+            return;
+        }
+        let statement = self.t == T::None || (self.t == T::Punct && matches!(self.last(), b";" | b"}" | b"{")) || self.line_before(from);
+        match text {
+            "class" => { let k = self.stack.len() - 1; self.stack[k].class_next = true; }
+            // `x = function() {}` is a value, so that a `/` after it divides.
+            "function" => { let k = self.stack.len() - 1; self.stack[k].func_next = !statement && !matches!(self.last(), b"default" | b"export") && !self.last_is(")"); }
+            "import" => {
+                if self.base.is_empty() {}
+                else if nc == b'(' {
+                    let comma = self.at(self.skip(next + 1)) != b')';
+                    self.swap(from, next + 1, &format!("__ga_import({}{}", json::quoted(self.base), if comma { "," } else { "" }));
+                    self.head = false;
+                    self.stack.push(Level { kind: B::Paren, asks: 0, class_next: false, func_next: false });
+                    self.token(T::Punct, next, next + 1);
+                    return;
+                }
+                if nc == b'.' {
+                    let a = self.skip(next + 1);
+                    let b = self.skip(a + 4);
+                    let c = self.skip(b + 1);
+                    if self.s[a..].starts_with(b"meta") {
+                        self.module = true;
+                        if self.at(b) == b'.' && self.s[c..].starts_with(b"url") && !in_name(self.at(c + 3))
+                            && !(self.at(self.skip(c + 3)) == b'=' && self.at(self.skip(c + 3) + 1) != b'=') {
+                            self.swap(from, c + 3, &json::quoted(self.base));
+                            self.head = false;
+                            self.token(T::Text, c, c + 3);
+                            return;
+                        }
+                    }
+                } else if self.stack.len() == 1 && statement { self.names = true; self.exporting = false; self.module = true; }
+            }
+            "export" => if self.stack.len() == 1 && statement {
+                self.module = true;
+                if nc == b'{' || nc == b'*' { self.names = true; self.exporting = true; }
+            },
+            _ => {}
+        }
+        self.head = matches!(text, "if" | "while" | "for" | "with") || (self.head && text == "await");
+        self.token(T::Keyword, from, to);
+    }
+
+    fn line_before(&self, from: usize) -> bool {
+        let mut k = self.to;
+        while k < from { if self.s[k] == b'\n' { return true; } k += 1; }
+        false
+    }
+
+    fn location(&mut self, from: usize, to: usize, member: bool, next: usize) {
+        let new = "__ga_location";
+        if member {
+            if self.before == T::Ident && &self.s[self.before_from..self.before_to] == b"super" { return; }
+            self.swap(from, to, new);
+            return;
+        }
+        let nc = self.at(next);
+        let top = self.top();
+        let first = self.t == T::Punct && (self.last() == b"{" || self.last() == b",");
+        let modified = self.t == T::Ident && matches!(self.last(), b"get" | b"set" | b"async" | b"static") || self.last_is("*");
+        match top.kind {
+            B::Object if first && (nc == b':' || nc == b'(') => {}
+            B::Object if modified && nc == b'(' => {}
+            B::Object if first && (nc == b',' || nc == b'}' || (nc == b'=' && self.at(next + 1) != b'=')) => self.swap(from, to, "location:__ga_location"),
+            B::Class if modified || (self.t == T::Punct && matches!(self.last(), b"{" | b"}" | b";")) || (!self.last_is("=") && self.line_before(from)) => {}
+            B::Names => {
+                if self.last_is("as") { if !self.exporting { self.swap(from, to, new); } }
+                else if self.exporting { self.swap(from, to, if self.s[next..].starts_with(b"as") { new } else { "__ga_location as location" }); }
+                else if !self.s[next..].starts_with(b"as") { self.swap(from, to, "location as __ga_location"); }
+            }
+            _ => self.swap(from, to, new),
+        }
+    }
+
+    fn number(&mut self) {
+        let from = self.i;
+        let mut i = from;
+        let hex = self.s[i] == b'0' && matches!(self.at(i + 1), b'x' | b'X' | b'b' | b'B' | b'o' | b'O');
+        while i < self.s.len() {
+            let c = self.s[i];
+            if in_name(c) || c == b'.' { i += 1; if !hex && (c == b'e' || c == b'E') && matches!(self.at(i), b'+' | b'-') { i += 1; } } else { break; }
+        }
+        self.token(T::Number, from, i);
+    }
+
+    fn punct(&mut self) {
+        let from = self.i;
+        let c = self.s[from];
+        let c1 = self.at(from + 1);
+        let mut len = 1;
+        let mut ternary = false;
+        match c {
+            b'{' => {
+                let kind = self.brace_kind();
+                let k = self.stack.len() - 1;
+                self.stack[k].class_next = false;
+                if kind == B::Func || kind == B::Block { self.stack[k].func_next = false; }
+                self.stack.push(Level { kind, asks: 0, class_next: false, func_next: false });
+            }
+            b'(' => { let kind = if self.head { B::HeadParen } else { B::Paren }; self.stack.push(Level { kind, asks: 0, class_next: false, func_next: false }); }
+            b'[' => {
+                // window[name], where the name may turn out to be `location`
+                let of = (self.t == T::Ident && matches!(self.last(), b"window" | b"self" | b"top" | b"parent" | b"globalThis" | b"document" | b"frames"))
+                    || (self.last_is("]") && self.keyed == self.to);
+                let first = self.skip(from + 1);
+                let next = self.at(first);
+                // A plain "name" or 0 can stay as it is.
+                let mut end = first;
+                if next == b'"' || next == b'\'' { end += 1; while end < self.s.len() && self.s[end] != next { if self.s[end] == b'\\' { end += 1; } end += 1; } end += 1; }
+                else { while self.at(end).is_ascii_digit() { end += 1; } }
+                let plain = end > first && self.at(self.skip(end)) == b']';
+                self.stack.push(Level { kind: B::Square, asks: 0, class_next: false, func_next: false });
+                if of && !self.base.is_empty() && next != b']' && !plain {
+                    self.keys.push(self.stack.len());
+                    self.swap(from, from + 1, "[__ga_key(");
+                }
+            }
+            b'}' | b')' | b']' => {
+                if c == b')' && !self.keys.is_empty() && self.keys[self.keys.len() - 1] == self.stack.len() { let _ = self.keys.pop(); self.swap(from, from + 1, "))"); }
+                if c == b']' && !self.keys.is_empty() && self.keys[self.keys.len() - 1] == self.stack.len() {
+                    let _ = self.keys.pop();
+                    self.swap(from, from + 1, ")]");
+                    self.keyed = from + 1;
+                } else if c == b']' && self.stack.len() > 1 && self.before == T::Punct && self.t == T::Text && self.last() == b"\"location\"" { self.keyed = from + 1; }
+                if self.stack.len() > 1 { self.closed = self.top().kind; let _ = self.stack.pop(); } else { self.closed = B::Block; }
+                if c == b'}' && self.closed == B::Template { self.template(from + 1); return; }
+            }
+            b'?' => {
+                if c1 == b'.' && !self.at(from + 2).is_ascii_digit() { len = 2; }
+                else if c1 == b'?' { len = if self.at(from + 2) == b'=' { 3 } else { 2 }; }
+                else { let k = self.stack.len() - 1; self.stack[k].asks += 1; }
+            }
+            b':' => { let k = self.stack.len() - 1; if self.stack[k].asks > 0 { self.stack[k].asks -= 1; ternary = true; } }
+            b'+' | b'-' if c1 == c => len = 2,
+            b'=' if c1 == b'>' => len = 2,
+            b'.' if c1 == b'.' && self.at(from + 2) == b'.' => len = 3,
+            b';' => { self.names = false; let k = self.stack.len() - 1; self.stack[k].asks = 0; }
+            _ => {}
+        }
+        self.ternary_colon = ternary;
+        self.head = false;
+        self.token(T::Punct, from, from + len);
+    }
+
+    fn run(&mut self) {
+        loop {
+            self.space();
+            if self.i >= self.s.len() { return; }
+            let c = self.s[self.i];
+            if starts_name(c) { self.word(); }
+            else if c.is_ascii_digit() || (c == b'.' && self.at(self.i + 1).is_ascii_digit()) { self.head = false; self.number(); }
+            else if c == b'"' || c == b'\'' { self.head = false; self.text(); }
+            else if c == b'`' { self.head = false; let from = self.i + 1; self.template(from); }
+            else if c == b'#' && starts_name(self.at(self.i + 1)) {
+                let from = self.i;
+                let mut to = from + 1;
+                while in_name(self.at(to)) { to += 1; }
+                self.token(T::Ident, from, to);
+            }
+            else if c == b'/' && self.regex_allowed() { self.head = false; self.regex(); }
+            else if c == b'<' && self.s[self.i..].starts_with(b"<!--") && (self.t == T::None || self.line_before(self.i)) {
+                let from = self.i;
+                while self.i < self.s.len() && self.s[self.i] != b'\n' { self.i += 1; }
+                let to = self.i;
+                self.swap(from, to, "");
+            }
+            else if c == b'-' && self.s[self.i..].starts_with(b"-->") && (self.t == T::None || self.line_before(self.i)) {
+                let from = self.i;
+                while self.i < self.s.len() && self.s[self.i] != b'\n' { self.i += 1; }
+                let to = self.i;
+                self.swap(from, to, "");
+            }
+            else { self.punct(); }
+        }
+    }
+}

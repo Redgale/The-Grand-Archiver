@@ -1,0 +1,191 @@
+//! Finds a Chromium-family browser, starts it, and speaks the DevTools protocol with it.
+
+use crate::json::{self, J};
+use crate::net::{self, WebSocket};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub fn is_windows() -> bool { std::path::MAIN_SEPARATOR == '\\' }
+fn env(name: &str) -> String { std::env::var(name).unwrap_or_default() }
+
+pub fn home() -> PathBuf { PathBuf::from(if is_windows() { env("USERPROFILE") } else { env("HOME") }) }
+
+/// Where the app keeps its own things: the window's profile, and a browser if it had to download one.
+pub fn data_dir() -> PathBuf {
+    if is_windows() { return PathBuf::from(env("LOCALAPPDATA")).join("GrandArchiver"); }
+    let x = env("XDG_DATA_HOME");
+    if x.is_empty() { home().join(".local/share/grand-archiver") } else { PathBuf::from(x).join("grand-archiver") }
+}
+
+fn exists(p: &Path) -> bool { std::fs::metadata(p).is_ok() }
+
+/// Folders inside `dir` whose names start with `prefix`, the last by name first.
+fn versions(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries { if let Ok(e) = e { let n = e.file_name().to_string_lossy().to_string(); if n.starts_with(prefix) { out.push(n); } } }
+    }
+    out.sort();
+    out.reverse();
+    out.iter().map(|n| dir.join(n)).collect()
+}
+
+/// Every browser that was found, the best first.
+pub fn find_all() -> Vec<String> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let own = env("GRAND_ARCHIVER_BROWSER");
+    if !own.is_empty() { out.push(PathBuf::from(own)); }
+    if is_windows() {
+        for root in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "ProgramW6432"] {
+            let root = env(root);
+            if root.is_empty() { continue; }
+            for sub in ["Google\\Chrome\\Application\\chrome.exe", "Microsoft\\Edge\\Application\\msedge.exe", "BraveSoftware\\Brave-Browser\\Application\\brave.exe", "Chromium\\Application\\chrome.exe", "Vivaldi\\Application\\vivaldi.exe"] {
+                out.push(PathBuf::from(root.as_str()).join(sub));
+            }
+        }
+        for v in versions(&data_dir().join("browser"), "chrome-") { out.push(v.join("chrome.exe")); }
+        for v in versions(&PathBuf::from(env("LOCALAPPDATA")).join("ms-playwright"), "chromium-") { out.push(v.join("chrome-win64\\chrome.exe")); out.push(v.join("chrome-win\\chrome.exe")); }
+    } else {
+        for name in ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge-stable", "brave-browser", "brave", "vivaldi-stable"] {
+            for dir in env("PATH").split(':') { if !dir.is_empty() { out.push(PathBuf::from(dir).join(name)); } }
+        }
+        for v in versions(&data_dir().join("browser"), "chrome-") { out.push(v.join("chrome")); }
+        for v in versions(&home().join(".cache/puppeteer/chrome"), "linux-") { out.push(v.join("chrome-linux64/chrome")); }
+        for v in versions(&home().join(".cache/ms-playwright"), "chromium-") { out.push(v.join("chrome-linux64/chrome")); out.push(v.join("chrome-linux/chrome")); }
+        for root in [PathBuf::from("/var/lib/flatpak/exports/bin"), home().join(".local/share/flatpak/exports/bin")] {
+            for id in ["com.google.Chrome", "org.chromium.Chromium", "com.microsoft.Edge", "com.brave.Browser", "io.github.ungoogled_software.ungoogled_chromium"] { out.push(root.join(id)); }
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for p in out { let t = p.to_string_lossy().to_string(); if !seen.contains(&t) && exists(&p) { seen.push(t); } }
+    seen
+}
+
+/// A folder for a browser's profile. A Flatpak only sees its own folder under `~/.var/app`.
+fn profile_dir(browser: &str, name: &str) -> PathBuf {
+    if let Some(i) = browser.find("flatpak/exports/bin/") {
+        return home().join(".var/app").join(&browser[i + 20..]).join("cache").join(name);
+    }
+    if name == "window" { data_dir().join("window") } else { std::env::temp_dir().join(name) }
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Event { pub session: String, pub method: String, pub params: J }
+
+#[derive(Drop)]
+pub struct Browser { child: Child, ws: WebSocket, next: usize, pub events: VecDeque<Event>, pub replies: VecDeque<(usize, Result<J, String>)>, profile: PathBuf, open: bool }
+
+impl Browser {
+    /// Starts a browser with a profile of its own, so nothing of the user's is seen or kept.
+    pub fn start(path: &str, headless: bool) -> Result<Browser, String> {
+        let profile = profile_dir(path, &format!("grand-archiver-{:016x}", net::random()));
+        std::fs::create_dir_all(&profile).map_err(|e| format!("can't make {}: {}", profile.display(), e))?;
+        let mut c = Command::new(path);
+        c.arg(format!("--user-data-dir={}", profile.display()));
+        for a in ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-networking",
+            "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-popup-blocking", "--disable-session-crashed-bubble", "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--autoplay-policy=no-user-gesture-required", "--enable-unsafe-swiftshader", "--password-store=basic",
+            "--use-mock-keychain", "--disable-features=Translate,MediaRouter,OptimizationHints", "--window-size=1366,850"] { c.arg(a); }
+        if headless { c.arg("--headless=new"); c.arg("--mute-audio"); c.arg("--hide-scrollbars"); }
+        c.arg("about:blank");
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = c.spawn().map_err(|e| format!("can't start {}: {}", path, e))?;
+        let file = profile.join("DevToolsActivePort");
+        let end = Instant::now() + Duration::from_secs(40);
+        let ws = loop {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                let mut lines = text.lines();
+                let port: u16 = lines.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let place = lines.next().unwrap_or("").trim().to_string();
+                if port > 0 && !place.is_empty() { break WebSocket::connect(port, &place); }
+            }
+            if let Ok(Some(status)) = child.try_wait() { let _ = std::fs::remove_dir_all(&profile); return Err(format!("the browser stopped at once ({})", status)); }
+            if Instant::now() > end { let _ = child.kill(); let _ = child.wait(); let _ = std::fs::remove_dir_all(&profile); return Err("the browser didn't open its debugging port".to_string()); }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        match ws {
+            Ok(ws) => Ok(Browser { child, ws, next: 1, events: VecDeque::new(), replies: VecDeque::new(), profile, open: true }),
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); let _ = std::fs::remove_dir_all(&profile); Err(e) }
+        }
+    }
+
+    /// Sends a command without waiting. Its answer comes in `replies`.
+    pub fn post(&mut self, session: &str, method: &str, params: J) -> Result<usize, String> {
+        let id = self.next;
+        self.next += 1;
+        let mut m = vec![("id", json::n(id)), ("method", json::s(method)), ("params", params)];
+        if !session.is_empty() { m.push(("sessionId", json::s(session))); }
+        self.ws.send(&json::obj(m).text())?;
+        Ok(id)
+    }
+
+    /// Takes in one message, if one comes in time.
+    pub fn pump(&mut self, wait: Duration) -> Result<bool, String> {
+        let data = match self.ws.receive(wait) { Ok(Some(d)) => d, Ok(None) => return Ok(false), Err(e) => { self.open = false; return Err(e); } };
+        let mut m = json::parse(&data)?;
+        if !m.get("id").is_null() {
+            let id = m.get("id").int() as usize;
+            let e = m.at("error.message").str().to_string();
+            let failed = !m.get("error").is_null();
+            let mut result = J::Null;
+            if let J::Obj(items) = &mut m { for (k, v) in items.iter_mut() { if k.as_str() == "result" { result = std::mem::replace(v, J::Null); } } }
+            self.replies.push_back((id, if failed { Err(e) } else { Ok(result) }));
+        } else {
+            let session = m.get("sessionId").str().to_string();
+            let method = m.get("method").str().to_string();
+            let mut params = J::Null;
+            if let J::Obj(items) = &mut m { for (k, v) in items.iter_mut() { if k.as_str() == "params" { params = std::mem::replace(v, J::Null); } } }
+            self.events.push_back(Event { session, method, params });
+        }
+        Ok(true)
+    }
+
+    /// The answer to a posted command, if it is there.
+    pub fn take(&mut self, id: usize) -> Option<Result<J, String>> {
+        let k = self.replies.iter().position(|r| r.0 == id)?;
+        self.replies.remove(k).map(|r| r.1)
+    }
+
+    /// Sends a command and waits for its answer. Events that come meanwhile are kept.
+    pub fn call(&mut self, session: &str, method: &str, params: J, wait: Duration) -> Result<J, String> {
+        let id = self.post(session, method, params)?;
+        let end = Instant::now() + wait;
+        loop {
+            if let Some(r) = self.take(id) { return r.map_err(|e| format!("{}: {}", method, e)); }
+            if Instant::now() > end { return Err(format!("{} took too long", method)); }
+            self.pump(Duration::from_millis(100))?;
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.open { let _ = self.call("", "Browser.close", J::Obj(Vec::new()), Duration::from_secs(3)); }
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end { if let Ok(Some(_)) = self.child.try_wait() { break; } std::thread::sleep(Duration::from_millis(50)); }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.profile).is_ok() || !exists(&self.profile) { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Opens a page in a window of its own, without tabs or an address bar.
+pub fn open_window(path: &str, url: &str) -> Result<Child, String> {
+    let profile = profile_dir(path, "window");
+    let _ = std::fs::create_dir_all(&profile);
+    let mut c = Command::new(path);
+    c.arg(format!("--user-data-dir={}", profile.display())).arg(format!("--app={}", url));
+    for a in ["--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-networking", "--disable-component-update", "--disable-extensions", "--window-size=1080,800", "--class=GrandArchiver"] { c.arg(a); }
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c.spawn().map_err(|e| format!("can't open a window with {}: {}", path, e))
+}
+
+/// Opens a file, a folder or a link with whatever the system uses for it.
+pub fn open_with_system(target: &str) -> Result<(), String> {
+    let mut c = if is_windows() { Command::new("explorer.exe") } else { Command::new("xdg-open") };
+    c.arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c.spawn().map(|mut child| { std::thread::spawn(move || { let _ = child.wait(); }); }).map_err(|e| format!("can't open {}: {}", target, e))
+}

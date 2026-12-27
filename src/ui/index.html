@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>The Grand Archiver</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23a8671a'/%3E%3Cpath d='M7 9h18v5H7zM9 15h14v9H9zM13 18h6' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#f4f2ee;--card:#fffefb;--line:#ddd8cd;--text:#23211d;--soft:#6b665c;--hot:#96570f;--hot-text:#fff;--good:#2f6b3f;--bad:#a5341f;--field:#fff;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#191a1d;--card:#222428;--line:#363940;--text:#e9e6df;--soft:#a19d94;--hot:#e0a84a;--hot-text:#20190b;--good:#7fc492;--bad:#ef8d78;--field:#1b1d20}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,"Segoe UI",sans-serif;min-height:100vh}
+main{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(260px,1fr);gap:28px;max-width:1120px;margin:0 auto;padding:28px}
+@media(max-width:820px){main{grid-template-columns:minmax(0,1fr);padding:18px}}
+h1{font:600 24px/1.2 Georgia,"Times New Roman",serif;margin:0 0 20px}h2{font-size:15px;font-weight:600;margin:0 0 10px}
+label.top,legend{font-weight:600;display:block;margin:0 0 6px;padding:0}fieldset{border:0;margin:20px 0 0;padding:0;min-width:0}
+input[type=text],input[type=number],select{font:inherit;color:inherit;background:var(--field);border:1px solid var(--line);border-radius:7px;padding:8px 10px;width:100%;min-width:0}
+#url{font-size:17px;padding:11px 13px}
+:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+.pick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.pick.two{grid-template-columns:repeat(2,minmax(0,1fr))}@media(max-width:560px){.pick{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.pick label{border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--card);cursor:pointer;display:block}.pick label:has(:checked){border-color:var(--hot);box-shadow:inset 0 0 0 1px var(--hot)}.pick label:has(:focus-visible){outline:2px solid var(--hot);outline-offset:2px}
+.pick input{position:absolute;opacity:0;pointer-events:none}.pick b{display:block;font-weight:600}.pick span{color:var(--soft);font-size:13px;display:block}
+details{margin-top:20px;border-top:1px solid var(--line);padding-top:12px}summary{cursor:pointer;font-weight:600}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px 18px;margin-top:14px}.grid .wide{grid-column:1/-1}.grid small,.check small{color:var(--soft);display:block;font-size:13px}
+.skip{margin:0}.skip div{display:flex;flex-wrap:wrap;gap:6px 18px;margin-bottom:4px}.skip input{accent-color:var(--hot);margin:0 4px 0 0}.check{display:flex;gap:9px;align-items:flex-start;grid-column:1/-1}.check input{margin:4px 0 0;accent-color:var(--hot)}
+button{font:inherit;font-weight:600;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text);padding:8px 14px;cursor:pointer}button:hover{border-color:var(--soft)}button:disabled{opacity:.5;cursor:default}
+button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);padding:11px 22px;font-size:16px}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}#go{margin-top:22px}
+#job{margin-top:24px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}#job .row{justify-content:space-between}
+#stats{color:var(--soft);font-variant-numeric:tabular-nums}#log{margin:12px 0 0;max-height:210px;overflow:auto;font:12.5px/1.6 ui-monospace,Consolas,monospace;color:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere}
+.good{color:var(--good)}.bad{color:var(--bad)}
+.item{border-top:1px solid var(--line);padding:11px 0}.item b{display:block;overflow-wrap:anywhere;font-weight:600}.item span{color:var(--soft);font-size:13px}.item .row{margin-top:7px;gap:7px}.item button{padding:4px 10px;font-size:13px}
+#empty{color:var(--soft)}.warn{border:1px solid var(--bad);border-radius:9px;padding:12px 14px;margin-bottom:18px}
+</style></head><body><main>
+<section><h1>The Grand Archiver</h1>
+<div id="nobrowser" class="warn" hidden><p style="margin:0 0 10px">Archiving needs Chrome, Chromium, Edge or Brave, and none was found on this computer.</p><button id="fetch" type="button">Download Chromium (about 180 MB)</button></div>
+<form id="form"><label class="top" for="url">Address</label><input id="url" type="text" placeholder="https://example.com/page" autocomplete="off" spellcheck="false" autofocus required>
+<fieldset><legend>How much of it</legend><div class="pick">
+<label><input type="radio" name="scope" value="page" checked><b>This page</b><span>Just the address</span></label>
+<label><input type="radio" name="scope" value="path"><b>This path</b><span>Pages below it</span></label>
+<label><input type="radio" name="scope" value="host"><b>This host</b><span>Every page it links</span></label>
+<label><input type="radio" name="scope" value="site"><b>Whole site</b><span>With subdomains</span></label></div></fieldset>
+<fieldset><legend>Who opens it</legend><div class="pick two">
+<label><input type="radio" name="manual" value="" checked><b>The archiver</b><span>Loads, scrolls and presses play in the background</span></label>
+<label><input type="radio" name="manual" value="1"><b>You</b><span>Use the site in a window; whatever loads is kept. Best for games with levels.</span></label></div></fieldset>
+<details id="more"><summary>More options</summary><div class="grid">
+<div class="wide"><label class="top" for="folder">Save in</label><input id="folder" type="text" spellcheck="false"></div>
+<div><label class="top" for="pages">Most pages</label><input id="pages" type="number" min="1" max="100000" value="50"></div>
+<div><label class="top" for="wait">Seconds to wait for a page</label><input id="wait" type="number" min="3" max="600" value="30"><small>Big games may need more. Pages that go quiet end sooner.</small></div>
+<div><label class="top" for="threads">Imaginary threads</label><select id="threads"><option value="auto">When the site needs them</option><option value="on">Always</option><option value="off">Never</option></select><small>Stand in for SharedArrayBuffer, which files can't have.</small></div>
+<div><label class="top" for="browser">Browser</label><select id="browser"></select></div>
+<fieldset class="wide skip"><legend>Leave out</legend><div><label><input type="checkbox" name="skip" value="images"> Images</label><label><input type="checkbox" name="skip" value="video"> Video</label><label><input type="checkbox" name="skip" value="audio"> Audio</label><label><input type="checkbox" name="skip" value="fonts"> Fonts</label><label><input type="checkbox" name="skip" value="styles"> Style sheets</label><label><input type="checkbox" name="skip" value="text"> Text and data files</label></div><small>Makes a smaller file. Images turn blank and sounds silent. Without style sheets or data files, many sites and games break.</small></fieldset>
+<label class="check"><input type="checkbox" id="snapshot"><span>Keep only how it looks<small>The page as it stands, without its scripts. Good for articles.</small></span></label>
+<label class="check"><input type="checkbox" id="links"><span>Let links lead out of the archive<small>Otherwise a link to anything that wasn't saved does nothing.</small></span></label>
+<label class="check"><input type="checkbox" id="live"><span>Let the archive use the internet<small>For sites that need their server. What wasn't saved is then asked for live, if the server allows it.</small></span></label>
+<label class="check"><input type="checkbox" id="minify" checked><span>Minify<small>Drops comments and spare space from scripts, styles and markup.</small></span></label></div></details>
+<button class="main" id="go">Archive</button></form>
+<div id="job" hidden><div class="row"><b id="status" role="status"></b><span class="row"><button id="finish" class="main" hidden style="padding:7px 16px;font-size:15px">Finish</button><button id="cancel" hidden>Cancel</button></span></div><div id="stats"></div><div id="log" tabindex="0" aria-label="Log"></div></div>
+</section>
+<aside><div class="row" style="justify-content:space-between;margin:4px 0 12px"><h2 style="margin:0">Saved archives</h2><button id="reveal" style="padding:4px 10px;font-size:13px">Open folder</button></div><div id="list"></div><p id="empty" hidden>Nothing yet. Finished archives show up here.</p></aside>
+</main><script>
+'use strict';
+const $ = i => document.getElementById(i), token = new URLSearchParams(location.search).get('t'); history.replaceState(null, '', '/'); if (token) sessionStorage.t = token;
+const api = async (path, body) => { const r = await fetch('/api/' + path, {method: 'POST', headers: {'x-token': sessionStorage.t || ''}, body: JSON.stringify(body || {})}); const j = await r.json(); if (j.error) throw Error(j.error); return j; };
+const size = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+let shown = 0, last = '', from = null;
+const fail = e => { $('job').hidden = false; $('status').textContent = e.message; $('status').className = 'bad'; };
+const list = async () => {
+  const j = await api('library'); $('list').textContent = ''; $('empty').hidden = j.items.length > 0;
+  for (const a of j.items) {
+    const d = document.createElement('div'); d.className = 'item'; const b = document.createElement('b'), s = document.createElement('span'), r = document.createElement('div'); r.className = 'row';
+    b.textContent = a.title || a.name; s.textContent = a.name + ', ' + size(a.size);
+    const btn = (t, f, hint) => { const x = document.createElement('button'); x.textContent = t; if (hint) x.title = hint; x.onclick = () => f().catch(fail); r.append(x); };
+    btn('Open', () => api('open', {name: a.name})); if (a.isolated) btn('Open with real threads', () => api('serve', {name: a.name}), 'Serves the file from this app, so that the browser allows SharedArrayBuffer. Faster than imaginary threads.');
+    d.append(b, s, r); $('list').append(d);
+  }
+};
+const setup = async () => {
+  const s = await api('setup'); if (!$('folder').value) $('folder').value = s.folder; const old = $('browser').value; $('browser').textContent = '';
+  for (const p of s.browsers) { const o = document.createElement('option'); o.value = p; o.textContent = p.length > 48 ? '…' + p.slice(-46) : p; $('browser').append(o); } if (old) $('browser').value = old;
+  $('nobrowser').hidden = s.browsers.length > 0; $('go').disabled = !s.browsers.length;
+};
+const words = {running: 'Recording the site', recording: 'Your turn: use the site in the other window', packing: 'Packing it into one file', done: 'Done', failed: "That didn't work", cancelled: 'Cancelled', downloading: 'Downloading Chromium'};
+const poll = async () => {
+  try {
+    const j = await api('state', {since: shown});
+    const busy = ['running', 'recording', 'packing', 'downloading'].includes(j.state);
+    if (j.state != 'idle') {
+      $('job').hidden = false; $('status').textContent = words[j.state] || j.state; $('status').className = j.state == 'done' ? 'good' : j.state == 'failed' ? 'bad' : '';
+      $('stats').textContent = j.state == 'downloading' ? '' : `${j.pages} page${j.pages == 1 ? '' : 's'}${j.queued ? ` (${j.queued} waiting)` : ''}, ${j.files} files, ${size(j.bytes)}` + (j.state == 'done' ? `. Archive: ${size(j.size)}` + (j.missed ? `. ${j.missed} files couldn't be fetched` : '') : '');
+      const box = $('log'), end = box.scrollTop + box.clientHeight > box.scrollHeight - 20; if (j.log.length) box.append(j.log.join('\n') + '\n'); shown = j.next; if (end) box.scrollTop = box.scrollHeight;
+    }
+    $('go').disabled = busy || !$('browser').options.length; $('go').textContent = busy ? 'Working' : 'Archive'; $('cancel').hidden = !busy || j.state == 'packing' || j.state == 'downloading'; $('finish').hidden = j.state != 'recording';
+    if (j.state != last) { if (last && !busy) { list(); setup(); } last = j.state; }
+  } catch (e) { if (e instanceof TypeError) { $('job').hidden = false; $('status').textContent = 'The app has stopped. Start it again to go on.'; $('status').className = 'bad'; } }
+  setTimeout(poll, 500);
+};
+$('form').onsubmit = async e => {
+  e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, skip: f.getAll('skip')}); }
+  catch (x) { fail(x); $('go').disabled = false; }
+};
+$('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };
+$('folder').onchange = () => api('folder', {folder: $('folder').value}).then(list).catch(fail);
+setup().then(list).then(poll).catch(fail);
+</script></body></html>

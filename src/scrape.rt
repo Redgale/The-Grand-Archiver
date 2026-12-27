@@ -1,0 +1,148 @@
+//! Finds files that captured documents and scripts name but didn't ask for while they were watched.
+
+use crate::html;
+use crate::urls;
+use std::collections::{HashMap, HashSet};
+
+const KINDS: [&str; 34] = ["js", "mjs", "css", "wasm", "json", "png", "jpg", "jpeg", "webp", "avif", "gif", "svg", "webm", "ogg", "mp3", "m4a", "wav", "mp4", "opus", "glb", "gltf", "bin", "atlas", "fnt", "ttf", "otf",
+    "woff", "woff2", "data", "unityweb", "ktx2", "basis", "xml", "txt"];
+
+fn asset(s: &str) -> bool {
+    match s.rfind('.') { Some(d) => d > 0 && !s[..d].ends_with('/') && KINDS.contains(&s[d + 1..].to_ascii_lowercase().as_str()), None => false }
+}
+
+/// The strings of a script or of JSON that look like names of files.
+pub fn names(b: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let q = b[i];
+        if q != b'"' && q != b'\'' && q != b'`' { i += 1; continue; }
+        let from = i + 1;
+        let mut k = from;
+        while k < b.len() && k - from < 160 && (b[k].is_ascii_alphanumeric() || b"_./%~@+()&, -".contains(&b[k])) { k += 1; }
+        i += 1;
+        if k >= b.len() || k - from < 4 { continue; }
+        // Text within text: \"name.png\"
+        if b[k] != q && !(b[k] == b'\\' && k + 1 < b.len() && b[k + 1] == q) { continue; }
+        let s = String::from_utf8_lossy(&b[from..k]).to_string();
+        i = k;
+        if asset(&s) { out.push(s); }
+    }
+    out
+}
+
+/// Addresses for the names in a script. A name's folder isn't known from the script alone, but if one of the names was asked for,
+/// that shows where the others of its kind are.
+pub fn siblings(text: &[u8], url: &str, have: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut places: HashMap<String, Vec<String>> = HashMap::new();
+    let mut open: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let module = url.contains(".js") || url.contains(".mjs");
+    for n in names(text) {
+        if !seen.insert(n.clone()) { continue; }
+        // Relative to the script itself, as in import("./chunk.js").
+        if module && (n.starts_with("./") || n.starts_with("../")) && (n.ends_with(".js") || n.ends_with(".mjs")) { if let Some(u) = urls::join(url, &n) { out.push(u); } continue; }
+        let bare = n.trim_start_matches("./").trim_start_matches('/').replace(' ', "%20");
+        let last = bare.rsplit('/').next().unwrap_or("").to_string();
+        let kind = bare.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let mut found = false;
+        if let Some(list) = have.get(&last) {
+            for u in list {
+                let path = u.split('?').next().unwrap_or("");
+                if !path.ends_with(&format!("/{}", bare)) { continue; }
+                found = true;
+                let place = path[..path.len() - bare.len()].to_string();
+                let l = places.entry(kind.clone()).or_insert(Vec::new());
+                if l.len() < 3 && !l.contains(&place) { l.push(place); }
+            }
+        }
+        if !found { open.push((kind, bare)); }
+    }
+    for (kind, bare) in open { if let Some(l) = places.get(&kind) { for p in l { out.push(format!("{}{}", p, bare)); } } }
+    out
+}
+
+/// What a document's markup asks for.
+pub fn document(h: &str, url: &str) -> Vec<String> {
+    let base = html::base_of(h, url);
+    let mut links: Vec<String> = Vec::new();
+    let b = h.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'<' || i + 1 >= b.len() || !b[i + 1].is_ascii_alphabetic() {
+            if h.is_char_boundary(i) && h[i..].starts_with("<!--") { i = match h[i..].find("-->") { Some(k) => i + k + 3, None => b.len() }; } else { i += 1; }
+            continue;
+        }
+        let mut k = i + 1;
+        while k < b.len() && b[k] > b' ' && b[k] != b'>' && b[k] != b'/' { k += 1; }
+        let name = h[i + 1..k].to_ascii_lowercase();
+        let (end, attrs) = html::tag(h, i);
+        i = end.max(k);
+        if matches!(name.as_str(), "img" | "script" | "source" | "video" | "audio" | "track" | "input" | "embed") { if let Some(s) = html::attr(&attrs, "src") { links.push(s.to_string()); } }
+        if name == "video" { if let Some(s) = html::attr(&attrs, "poster") { links.push(s.to_string()); } }
+        if name == "link" {
+            let rel = html::attr(&attrs, "rel").unwrap_or("").to_ascii_lowercase();
+            if rel.contains("stylesheet") || rel.contains("icon") || rel.contains("preload") || rel == "manifest" { if let Some(s) = html::attr(&attrs, "href") { links.push(s.to_string()); } }
+        }
+        if let Some(s) = html::attr(&attrs, "style") { links.append(&mut html::css_links(s)); }
+        if name == "script" || name == "style" {
+            let close = match find_tag(&h[i..], &format!("</{}", name)) { Some(k) => i + k, None => b.len() };
+            if name == "style" { links.append(&mut html::css_links(&h[i..close])); }
+            i = close;
+        }
+    }
+    let mut out = Vec::new();
+    for l in links { if let Some(u) = urls::join(&base, l.trim()) { if u.starts_with("http") { out.push(u); } } }
+    out
+}
+
+fn find_tag(h: &str, what: &str) -> Option<usize> {
+    let (a, w) = (h.as_bytes(), what.as_bytes());
+    let mut i = 0;
+    while i + w.len() <= a.len() { if a[i] == b'<' && a[i..i + w.len()].eq_ignore_ascii_case(w) { return Some(i); } i += 1; }
+    None
+}
+
+/// Sounds are often listed without folder or ending, as in [2,["bounce",false]]. Where the name of one that was asked for stands,
+/// names in the very same surroundings are its siblings.
+pub fn sounds(b: &[u8], have: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut shapes: Vec<(Vec<u8>, Vec<u8>, String, String)> = Vec::new();
+    for (last, list) in have {
+        let dot = match last.rfind('.') { Some(d) => d, None => continue };
+        if !matches!(&last[dot + 1..], "webm" | "ogg" | "mp3" | "m4a" | "wav" | "opus") || dot < 2 { continue; }
+        let quoted = format!("\"{}\"", last[..dot].replace("%20", " ")).into_bytes();
+        let mut i = 4;
+        while i + quoted.len() + 6 <= b.len() {
+            if b[i] == b'"' && b[i..].starts_with(&quoted) {
+                let after = i + quoted.len();
+                let shape = (b[i - 4..i].to_vec(), b[after..after + 6].to_vec());
+                for u in list {
+                    let place = u[..u.rfind('/').unwrap_or(0) + 1].to_string();
+                    let ending = last[dot..].to_string();
+                    if shapes.len() < 12 && !shapes.iter().any(|s| s.0 == shape.0 && s.1 == shape.1 && s.2 == place && s.3 == ending) { shapes.push((shape.0.clone(), shape.1.clone(), place, ending)); }
+                }
+                i = after;
+            } else { i += 1; }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    if shapes.is_empty() { return out; }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut i = 4;
+    while i < b.len() {
+        if b[i] != b'"' { i += 1; continue; }
+        let mut k = i + 1;
+        while k < b.len() && k - i < 80 && (b[k].is_ascii_alphanumeric() || b"_ -().".contains(&b[k])) { k += 1; }
+        if k + 7 > b.len() || b[k] != b'"' || k - i < 3 { i += 1; continue; }
+        for s in &shapes {
+            if b[i - 4..i] != s.0[..] || b[k + 1..k + 7] != s.1[..] { continue; }
+            let u = format!("{}{}{}", s.2, String::from_utf8_lossy(&b[i + 1..k]).replace(' ', "%20"), s.3);
+            if seen.insert(u.clone()) { out.push(u); }
+        }
+        i += 1;
+    }
+    out.truncate(300);
+    out
+}

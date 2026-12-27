@@ -1,0 +1,138 @@
+//! The Grand Archiver: saves a site, or a part of one, as a single HTML file that works on its own.
+
+mod browser;
+mod bundle;
+mod capture;
+mod codec;
+mod gui;
+mod html;
+mod js;
+mod json;
+mod net;
+mod scrape;
+mod skip;
+mod urls;
+
+use capture::{Progress, Settings, Shared};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use urls::Scope;
+
+const HELP: &str = "The Grand Archiver
+
+  grand-archiver                       open the app
+  grand-archiver URL [OPTION]...       archive from the command line
+
+  grand-archiver serve FILE            serve an archive with real threads allowed, instead of imaginary ones
+
+  -o, --out FILE       where to write it (default: a name from the address, here)
+  --scope SCOPE        page (default), path, host, or site (the host and its subdomains)
+  --pages N            the most pages to visit (default 50)
+  --wait SECONDS       the most time a page gets to settle (default 30)
+  --manual             show the browser and record what you do, until you press Enter
+  --no-play            don't press a game's or a player's start button
+  --snapshot           keep how the page looks, without its scripts
+  --threads MODE       fake threads for sites that need SharedArrayBuffer: auto (default), on, off
+  --live               let the archive use the network for what it doesn't have
+  --links              links that lead out of the archive keep working
+  --skip KINDS         leave out files, as in images,fonts: images, video, audio, fonts, styles, text
+                       (text is JSON, XML, plain text and subtitles; the page's own words always stay)
+  --no-minify          leave scripts, styles and markup as they were sent
+  --browser PATH       which Chromium, Chrome, Edge or Brave to use
+";
+
+pub fn archive(mut set: Settings, progress: &Shared) -> Result<String, String> {
+    if !set.url.contains("://") { set.url = format!("https://{}", set.url.trim()); }
+    if set.browser.is_empty() { set.browser = browser::find_all().first().cloned().ok_or_else(|| "No Chrome, Chromium, Edge or Brave was found. Install one, or name it with --browser.".to_string())?; }
+    if set.out.is_empty() { set.out = bundle::file_name(&set.url); }
+    progress.lock().state = "running".to_string();
+    let cap = capture::run(&set, progress)?;
+    let missed = cap.missed.len();
+    progress.lock().state = "packing".to_string();
+    let size = bundle::write(cap, &set, progress, &set.out)?;
+    let mut g = progress.lock();
+    g.size = size;
+    g.missed = missed;
+    g.out = set.out.clone();
+    g.state = "done".to_string();
+    Ok(set.out.clone())
+}
+
+fn command(args: &[String]) -> Result<(), String> {
+    let mut set = Settings::new("");
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let value = |i: usize| -> Result<String, String> { args.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", args[i])) };
+        match a {
+            "-o" | "--out" => { set.out = value(i)?; i += 1; }
+            "--scope" => { set.scope = match value(i)?.as_str() { "page" => Scope::Page, "path" => Scope::Path, "host" => Scope::Host, "site" => Scope::Site, other => return Err(format!("unknown scope {}", other)) }; i += 1; }
+            "--pages" => { set.max_pages = value(i)?.parse().map_err(|_| "--pages needs a number".to_string())?; i += 1; }
+            "--wait" => { set.wait = value(i)?.parse().map_err(|_| "--wait needs a number".to_string())?; i += 1; }
+            "--threads" => { set.threads = value(i)?; if !matches!(set.threads.as_str(), "auto" | "on" | "off") { return Err("--threads is auto, on or off".to_string()); } i += 1; }
+            "--browser" => { set.browser = value(i)?; i += 1; }
+            "--skip" => {
+                for k in value(i)?.split(',') {
+                    let k = k.trim().to_ascii_lowercase();
+                    if !skip::KINDS.contains(&k.as_str()) { return Err(format!("--skip knows {}, not {}", skip::KINDS.join(", "), k)); }
+                    if !set.skip.contains(&k) { set.skip.push(k); }
+                }
+                i += 1;
+            }
+            "--manual" => set.manual = true,
+            "--no-play" => set.play = false,
+            "--snapshot" => set.snapshot = true,
+            "--live" => set.live = true,
+            "--links" => set.keep_links = true,
+            "--no-minify" => set.minify = false,
+            _ if a.starts_with('-') => return Err(format!("unknown option {}", a)),
+            _ => { if !set.url.is_empty() { return Err("only one address at a time".to_string()); } set.url = a.to_string(); }
+        }
+        i += 1;
+    }
+    if set.url.is_empty() { return Err("no address given".to_string()); }
+    let progress: Shared = Arc::new(Mutex::new(Progress::new()));
+    let p = progress.clone();
+    let manual = set.manual;
+    let job = std::thread::spawn(move || { let r = archive(set, &p); if r.is_err() { p.lock().state = "failed".to_string(); } r });
+    if manual {
+        let p = progress.clone();
+        let _ = std::thread::spawn(move || { let mut line = String::new(); let _ = std::io::stdin().read_line(&mut line); p.lock().finish = true; });
+    }
+    let mut shown = 0;
+    loop {
+        let (lines, over) = { let g = progress.lock(); (g.log[shown.min(g.log.len())..].to_vec(), g.state == "done" || g.state == "failed") };
+        for l in &lines { println!("{}", l); }
+        shown += lines.len();
+        if over { break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = job.join()?;
+    let g = progress.lock();
+    println!("Wrote {} ({:.1} MB; {} pages, {} files{})", out, g.size as f64 / 1048576.0, g.pages, g.files, if g.missed > 0 { format!(", {} couldn't be fetched", g.missed) } else { String::new() });
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().map(|a| a.as_str()).unwrap_or("");
+    let result = match first {
+        "-h" | "--help" | "help" => { print!("{}", HELP); Ok(()) }
+        "js" if args.len() == 3 => rewrite_file(&args[1], &args[2]),
+        "" => gui::run(),
+        "serve" if args.len() == 2 => {
+            let path = std::path::PathBuf::from(args[1].as_str());
+            if std::fs::metadata(&path).is_err() { Err(format!("there is no {}", args[1])) }
+            else { gui::isolated().map(|(l, url)| { println!("{}", url); gui::serve_file(l, &path); }) }
+        }
+        _ => command(&args),
+    };
+    if let Err(e) = result { eprintln!("error: {}", e); std::process::exit(1); }
+}
+
+/// For tests/js-corpus.mjs.
+fn rewrite_file(from: &str, to: &str) -> Result<(), String> {
+    let d = std::fs::read(from).map_err(|e| format!("{}", e))?;
+    let o = js::rewrite(&String::from_utf8_lossy(&d), "https://x.test/dir/app.js", true);
+    std::fs::write(to, o.code.as_bytes()).map_err(|e| format!("{}", e))
+}

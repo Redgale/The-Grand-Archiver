@@ -1,0 +1,187 @@
+//! Writes a capture as one HTML file: a loader, the runtime, an index in JSON, and each file compressed in base64.
+
+use crate::capture::{say, Capture, Res, Settings, Shared};
+use crate::codec;
+use crate::html;
+use crate::js;
+use crate::json::{self, J};
+use crate::skip;
+use crate::urls;
+use std::collections::HashMap;
+use std::io::{BufWriter, Write};
+use std::sync::{Arc, Mutex};
+
+const LOADER: &str = include_str!("runtime/loader.html");
+const RUNTIME: &str = include_str!("runtime/runtime.js");
+const THREADS: &str = include_str!("runtime/threads.js");
+
+fn is_js(r: &Res) -> bool { r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("ecmascript") }
+fn is_css(r: &Res) -> bool { r.kind == "Stylesheet" || r.mime == "text/css" }
+
+/// Headers that a script might read. The rest are about the connection, or name the visitor.
+fn keeps(name: &str) -> bool {
+    !(name.starts_with("access-control") || name.starts_with("sec-") || name.starts_with("cross-origin") || name.starts_with("content-security")
+        || name.starts_with("cf-") || name.starts_with("x-amz") || name.starts_with("x-goog") || name.starts_with("x-cache") || name.starts_with("x-served")
+        || matches!(name, "set-cookie" | "connection" | "keep-alive" | "transfer-encoding" | "content-encoding" | "content-length" | "content-type" | "strict-transport-security" | "report-to" | "nel"
+            | "alt-svc" | "server" | "date" | "vary" | "via" | "age" | "expires" | "cache-control" | "etag" | "last-modified" | "accept-ranges" | "x-frame-options" | "x-xss-protection"
+            | "x-content-type-options" | "referrer-policy" | "permissions-policy" | "server-timing" | "timing-allow-origin" | "p3p" | "pragma" | "link" | "location" | "origin-agent-cluster"))
+}
+
+/// Advertising and measuring. What these answered names the visitor and is of no use later; only their scripts are kept,
+/// since sites wait for those.
+pub fn tracks(url: &str) -> bool {
+    let u = match urls::parse(url) { Some(u) => u, None => return false };
+    let host = u.name();
+    for d in ["doubleclick.net", "googleadservices.com", "googlesyndication.com", "google-analytics.com", "analytics.google.com", "googletagmanager.com", "adservice.google.com", "facebook.com", "bat.bing.com",
+        "adnxs.com", "amazon-adsystem.com", "criteo.com", "criteo.net", "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com", "scorecardresearch.com", "quantserve.com", "hotjar.com", "clarity.ms",
+        "mixpanel.com", "amplitude.com", "segment.io", "adsrvr.org", "taboola.com", "outbrain.com", "id5-sync.com", "3lift.com", "sharethrough.com", "smartadserver.com", "33across.com", "yieldmo.com",
+        "a-mo.net", "bidswitch.net", "lijit.com", "media.net", "indexww.com", "gumgum.com", "teads.tv", "seedtag.com", "the-ozone-project.com", "liadm.com", "crwdcntrl.net", "rlcdn.com", "demdex.net", "chartbeat.net",
+        "adsafeprotected.com", "moatads.com", "doubleverify.com", "googletagservices.com", "2mdn.net", "smilewanted.com", "sonobi.com", "kargo.com", "triplelift.com", "nr-data.net", "sentry.io", "flashtalking.com", "innovid.com", "celtra.com", "adform.net", "serving-sys.com", "ad.gt", "ads-twitter.com", "ads.linkedin.com", "tiktokw.us", "bidr.io", "mediavine.com"] {
+        if host == d || (host.ends_with(d) && host.as_bytes()[host.len() - d.len() - 1] == b'.') { return true; }
+    }
+    (host.starts_with("www.google.") || host == "poki.com") && (u.path.starts_with("/pagead/") || u.path.starts_with("/rmkt/") || u.path.starts_with("/rmt/") || u.path.starts_with("/ads/") || u.path.starts_with("/ccm/"))
+}
+
+#[derive(Drop)]
+struct Blob { raw: Vec<u8>, packed: Vec<u8>, deflated: bool }
+
+fn pack(raw: Vec<u8>) -> Blob {
+    // A sample tells whether it's worth trying; images, video and fonts are compressed already.
+    let worth = if raw.len() < 200 { false } else if raw.len() < 200000 { true } else { let mid = raw.len() / 2; codec::deflate(&raw[mid..mid + 65536]).len() < 63500 || codec::deflate(&raw[..65536]).len() < 60000 };
+    if worth {
+        let packed = codec::deflate(&raw);
+        if packed.len() + 32 < raw.len() / 100 * 97 + 32 { return Blob { raw, packed, deflated: true }; }
+    }
+    Blob { raw, packed: Vec::new(), deflated: false }
+}
+
+fn pack_all(files: Vec<Vec<u8>>) -> Vec<Blob> {
+    let count = files.len();
+    let mut jobs: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (i, f) in files.into_iter().enumerate() { jobs.push((i, f)); }
+    let jobs = Arc::new(Mutex::new(jobs));
+    let done: Arc<Mutex<Vec<(usize, Blob)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cores = match std::thread::available_parallelism() { Ok(n) => n.get().min(8), Err(_) => 2 };
+    let mut threads = Vec::new();
+    for _ in 0..cores.min(count.max(1)) {
+        let jobs = jobs.clone();
+        let done = done.clone();
+        threads.push(std::thread::spawn(move || loop {
+            let job = jobs.lock().pop();
+            match job { Some((i, raw)) => { let b = pack(raw); done.lock().push((i, b)); } None => break }
+        }));
+    }
+    for t in threads { let _ = t.join(); }
+    let mut list = std::mem::take(&mut *done.lock());
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (_, b) in list { out.push(b); }
+    out
+}
+
+pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Result<u64, String> {
+    let Capture { res, pages, isolated, agent, missed: _ } = cap;
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    let mut known: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut entries: Vec<J> = Vec::new();
+    let mut left = 0;
+    for mut r in res {
+        if r.kind != "Document" && !(is_js(&r) && !r.url.contains("viewthroughconversion")) && tracks(&r.url) { continue; }
+        let what = skip::kind(&r);
+        if r.redirect.is_empty() && set.skip.iter().any(|k| k == what) {
+            left += 1;
+            // An archive that may use the internet gets these from there.
+            if set.live { continue; }
+            skip::replace(&mut r, what);
+        }
+        let mut item = vec![("u", json::s(&r.url))];
+        if r.method != "GET" { item.push(("m", json::s(&r.method))); }
+        if !r.post.is_empty() { item.push(("p", json::s(&r.post))); }
+        if !r.redirect.is_empty() { item.push(("r", json::s(&r.redirect))); entries.push(json::obj(item)); continue; }
+        let document = r.kind == "Document";
+        let script = !document && is_js(&r);
+        let sheet = !document && is_css(&r);
+        if set.snapshot && script { continue; }
+        if r.status != 200 { item.push(("s", json::n(r.status))); }
+        let mut mime = r.mime.clone();
+        for (k, v) in &r.headers { if k == "content-type" { mime = v.to_ascii_lowercase(); } }
+        if document { mime = "text/html;charset=utf-8".to_string(); } else if script { mime = "text/javascript;charset=utf-8".to_string(); } else if sheet { mime = "text/css;charset=utf-8".to_string(); }
+        if !mime.is_empty() { item.push(("t", json::s(&mime))); }
+        if document { item.push(("d", json::n(1))); } else if script { item.push(("d", json::n(2))); } else if sheet { item.push(("d", json::n(3))); }
+        let mut kept: Vec<(String, J)> = Vec::new();
+        for (k, v) in &r.headers { if keeps(k) && v.len() < 2000 { kept.push((k.clone(), json::s(v))); } }
+        if !kept.is_empty() { item.push(("h", J::Obj(kept))); }
+        let url = r.url.clone();
+        let body = if (document || script || sheet) && !r.body.is_empty() {
+            let text = String::from_utf8_lossy(&r.body).to_string();
+            if document { html::process(&text, &url, set.minify, !set.snapshot).into_bytes() }
+            else if script { js::rewrite(&text, &url, set.minify).code.into_bytes() }
+            else if set.minify { html::css(&text).into_bytes() } else { text.into_bytes() }
+        } else { r.body };
+        let h = codec::hash(&body);
+        let same = known.entry(h).or_default();
+        let mut at = None;
+        for &k in same.iter() { if files[k] == body { at = Some(k); } }
+        let at = match at { Some(k) => k, None => { same.push(files.len()); files.push(body); files.len() - 1 } };
+        item.push(("b", json::n(at)));
+        entries.push(json::obj(item));
+    }
+    if left > 0 { say(progress, &format!("Left out {} files ({})", left, set.skip.join(", "))); }
+    say(progress, &format!("Packing {} files", files.len()));
+    let blobs = pack_all(files);
+    let mut sizes: Vec<J> = Vec::new();
+    for b in &blobs { sizes.push(J::Num(if b.deflated { b.raw.len() as f64 } else { -(b.raw.len() as f64) })); }
+    let mut list: Vec<J> = Vec::new();
+    for p in &pages { list.push(json::obj(vec![("u", json::s(&p.url)), ("t", json::s(&p.title))])); }
+    let id = format!("{:x}", codec::hash(format!("{}{}", pages[0].url, agent).as_bytes()));
+    let title = if pages[0].title.is_empty() { pages[0].url.clone() } else { pages[0].title.clone() };
+    let index = json::obj(vec![
+        ("v", json::n(1)), ("id", json::s(&id)), ("pages", J::Arr(list)), ("isolated", J::Bool(isolated)), ("threads", json::s(&set.threads)),
+        ("live", J::Bool(set.live)), ("links", J::Bool(set.keep_links)), ("snapshot", J::Bool(set.snapshot)), ("agent", json::s(&agent)), ("sizes", J::Arr(sizes)), ("res", J::Arr(entries)),
+    ]);
+
+    // Written beside its place and then moved there, so that a failure never leaves half an archive.
+    let part = format!("{}.part", path);
+    let f = std::fs::File::create(&part).map_err(|e| format!("can't write {}: {}", part, e))?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let csp = if set.live { "" } else { "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src data: blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; form-action 'none'; base-uri *\">" };
+    let mut ok = Ok(());
+    let head = LOADER.replace("{{TITLE}}", &html::encode(&title).replace('<', "&lt;")).replace("{{CSP}}", csp);
+    let (before, after) = match head.find("{{DATA}}") { Some(i) => (&head[..i], &head[i + 8..]), None => (head.as_str(), "") };
+    let mut put = |w: &mut BufWriter<std::fs::File>, text: &str| { if ok.is_ok() { ok = w.write_all(text.as_bytes()).map_err(|e| format!("can't write the archive: {}", e)); } };
+    put(&mut w, before);
+    put(&mut w, "<script type=\"application/json\" id=\"ga-index\">");
+    put(&mut w, &index.text());
+    put(&mut w, "</script>\n");
+    for (i, b) in blobs.iter().enumerate() {
+        put(&mut w, &format!("<script type=\"text/plain\" id=\"ga-{}\">", i));
+        // In pieces that base64 joins without padding.
+        for piece in (if b.deflated { &b.packed } else { &b.raw }).chunks(3 << 18) { put(&mut w, &codec::b64(piece)); }
+        put(&mut w, "</script>\n");
+    }
+    let runtime = js::rewrite(RUNTIME, "", true).code;
+    let threads = js::rewrite(THREADS, "", true).code;
+    let after = after.replace("{{RUNTIME}}", &format!("{}\n{}", threads, runtime));
+    put(&mut w, &after);
+    drop(put);
+    if ok.is_ok() { ok = w.flush().map_err(|e| format!("can't write the archive: {}", e)); }
+    drop(w);
+    if let Err(e) = ok { let _ = std::fs::remove_file(&part); return Err(e); }
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&part, path).map_err(|e| format!("can't write {}: {}", path, e))?;
+    let size = match std::fs::metadata(path) { Ok(m) => m.len(), Err(_) => 0 };
+    Ok(size)
+}
+
+/// `example.com-games-chess.html`, from an address.
+pub fn file_name(url: &str) -> String {
+    let u = match urls::parse(url) { Some(u) => u, None => return "archive.html".to_string() };
+    let mut out = String::new();
+    for c in format!("{}{}", u.host, u.path).chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' { out.push(c); } else if !out.ends_with('-') { out.push('-'); }
+        if out.len() >= 100 { break; }
+    }
+    let t = out.trim_matches('-').trim_matches('.').to_string();
+    let t = if t.ends_with(".html") { t[..t.len() - 5].to_string() } else { t };
+    format!("{}.html", if t.is_empty() { "archive".to_string() } else { t })
+}

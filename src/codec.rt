@@ -1,0 +1,284 @@
+//! Base64, hashing, and a DEFLATE compressor (LZ77 with lazy matching and dynamic Huffman codes).
+//! Browsers undo it with their built-in `DecompressionStream("deflate-raw")`.
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64(data: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() / 3 * 4 + 4);
+    let mut i = 0;
+    while i + 2 < data.len() {
+        let v = (data[i] as usize) << 16 | (data[i + 1] as usize) << 8 | data[i + 2] as usize;
+        out.push(ALPHABET[v >> 18]); out.push(ALPHABET[v >> 12 & 63]); out.push(ALPHABET[v >> 6 & 63]); out.push(ALPHABET[v & 63]);
+        i += 3;
+    }
+    let left = data.len() - i;
+    if left > 0 {
+        let v = (data[i] as usize) << 16 | if left == 2 { (data[i + 1] as usize) << 8 } else { 0 };
+        out.push(ALPHABET[v >> 18]); out.push(ALPHABET[v >> 12 & 63]);
+        out.push(if left == 2 { ALPHABET[v >> 6 & 63] } else { b'=' });
+        out.push(b'=');
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+pub fn unb64(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 4 * 3 + 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in text.as_bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62, b'/' | b'_' => 63, _ => continue,
+        };
+        acc = (acc << 6 | v as u32) & 0xFFFFFF;
+        bits += 6;
+        if bits >= 8 { bits -= 8; out.push((acc >> bits & 255) as u8); }
+    }
+    out
+}
+
+/// 64-bit FNV-1a over the bytes, for finding equal files. Equal hashes are compared byte by byte.
+pub fn hash(data: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in data { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+    h
+}
+
+const WINDOW: usize = 32768;
+const HASH_BITS: usize = 15;
+const BLOCK: usize = 40000;
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+#[derive(Drop)]
+struct Bits { out: Vec<u8>, acc: u64, n: u32 }
+impl Bits {
+    fn put(&mut self, v: u32, n: u32) {
+        self.acc |= (v as u64) << self.n;
+        self.n += n;
+        while self.n >= 8 { self.out.push((self.acc & 255) as u8); self.acc >>= 8; self.n -= 8; }
+    }
+    fn align(&mut self) { if self.n > 0 { self.out.push((self.acc & 255) as u8); self.acc = 0; self.n = 0; } }
+}
+
+/// (symbol, extra bits, extra value) of a match length.
+fn length_code(len: usize) -> (usize, u32, u32) {
+    if len == 258 { return (285, 0, 0); }
+    let v = len - 3;
+    if v < 8 { return (257 + v, 0, 0); }
+    let mut e = 0usize;
+    while (v >> e) >= 8 { e += 1; }
+    (257 + 4 * e + (v >> e), e as u32, (v & ((1 << e) - 1)) as u32)
+}
+
+fn distance_code(dist: usize) -> (usize, u32, u32) {
+    let v = dist - 1;
+    if v < 4 { return (v, 0, 0); }
+    let mut e = 0usize;
+    while (v >> e) >= 4 { e += 1; }
+    (2 * e + (v >> e), e as u32, (v & ((1 << e) - 1)) as u32)
+}
+
+/// Huffman code lengths of at most `limit` bits, by halving the counts until they fit.
+fn lengths(freq: &[u32], limit: u32) -> Vec<u8> {
+    let count = freq.len();
+    let mut f: Vec<u32> = freq.to_vec();
+    if f.iter().filter(|x| **x > 0).count() < 2 {
+        // A decoder wants a complete code, so there are always two symbols.
+        let mut k = 0;
+        while f.iter().filter(|x| **x > 0).count() < 2 { if f[k] == 0 { f[k] = 1; } k += 1; }
+    }
+    loop {
+        let mut leaves: Vec<(u64, usize)> = Vec::new();
+        for i in 0..count { if f[i] > 0 { leaves.push((f[i] as u64, i)); } }
+        leaves.sort();
+        let m = leaves.len();
+        let mut weight: Vec<u64> = leaves.iter().map(|x| x.0).collect();
+        let mut parent: Vec<usize> = vec![0; 2 * m];
+        let mut a = 0;
+        let mut b = m;
+        while weight.len() < 2 * m - 1 {
+            let node = weight.len();
+            let mut sum = 0u64;
+            for _ in 0..2 {
+                let pick = if a < m && (b >= node || weight[a] <= weight[b]) { a += 1; a - 1 } else { b += 1; b - 1 };
+                sum += weight[pick];
+                parent[pick] = node;
+            }
+            weight.push(sum);
+        }
+        let mut depth: Vec<u32> = vec![0; 2 * m];
+        let mut deepest = 0;
+        let mut i = 2 * m - 2;
+        while i > 0 { i -= 1; depth[i] = depth[parent[i]] + 1; if depth[i] > deepest { deepest = depth[i]; } }
+        if deepest <= limit {
+            let mut out = vec![0u8; count];
+            for (k, leaf) in leaves.iter().enumerate() { out[leaf.1] = depth[k] as u8; }
+            return out;
+        }
+        for x in f.iter_mut() { if *x > 0 { *x = *x / 2 + 1; } }
+    }
+}
+
+fn codes(lens: &[u8]) -> Vec<u32> {
+    let mut count = [0u32; 17];
+    for &l in lens { if l > 0 { count[l as usize] += 1; } }
+    let mut next = [0u32; 17];
+    let mut code = 0u32;
+    for l in 1..16 { code = (code + count[l - 1]) << 1; next[l] = code; }
+    let mut out = vec![0u32; lens.len()];
+    for (i, &l) in lens.iter().enumerate() {
+        if l > 0 {
+            let mut c = next[l as usize];
+            next[l as usize] += 1;
+            let mut r = 0u32;
+            for _ in 0..l { r = r << 1 | c & 1; c >>= 1; }
+            out[i] = r;
+        }
+    }
+    out
+}
+
+fn block(w: &mut Bits, tokens: &[(u16, u16)], raw: &[u8], last: bool) {
+    let mut lit = vec![0u32; 286];
+    let mut dis = vec![0u32; 30];
+    lit[256] = 1;
+    for &(a, d) in tokens {
+        if d == 0 { lit[a as usize] += 1; } else { lit[length_code(a as usize).0] += 1; dis[distance_code(d as usize).0] += 1; }
+    }
+    let ll = lengths(&lit, 15);
+    let dl = lengths(&dis, 15);
+    let mut nl = 286;
+    while nl > 257 && ll[nl - 1] == 0 { nl -= 1; }
+    let mut nd = 30;
+    while nd > 1 && dl[nd - 1] == 0 { nd -= 1; }
+    let mut all: Vec<u8> = ll[..nl].to_vec();
+    all.extend_from_slice(&dl[..nd]);
+    let mut runs: Vec<(usize, u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        let v = all[i];
+        let mut n = 1;
+        while i + n < all.len() && all[i + n] == v { n += 1; }
+        i += n;
+        if v == 0 {
+            while n >= 11 { let k = n.min(138); runs.push((18, 7, k as u32 - 11)); n -= k; }
+            if n >= 3 { runs.push((17, 3, n as u32 - 3)); n = 0; }
+        } else {
+            runs.push((v as usize, 0, 0));
+            n -= 1;
+            while n >= 3 { let k = n.min(6); runs.push((16, 2, k as u32 - 3)); n -= k; }
+        }
+        for _ in 0..n { runs.push((v as usize, 0, 0)); }
+    }
+    let mut cf = vec![0u32; 19];
+    for r in &runs { cf[r.0] += 1; }
+    let cl = lengths(&cf, 7);
+    let mut nc = 19;
+    while nc > 4 && cl[ORDER[nc - 1]] == 0 { nc -= 1; }
+    let mut size = 17 + 3 * nc as u64;
+    for r in &runs { size += cl[r.0] as u64 + r.1 as u64; }
+    for k in 0..286 { if lit[k] > 0 { size += lit[k] as u64 * (ll[k] as u64 + if k >= 265 && k < 285 { ((k - 261) / 4) as u64 } else { 0 }); } }
+    for k in 0..30 { if dis[k] > 0 { size += dis[k] as u64 * (dl[k] as u64 + if k >= 4 { (k / 2 - 1) as u64 } else { 0 }); } }
+    if size / 8 >= raw.len() as u64 + 5 * (raw.len() as u64 / 65535 + 1) {
+        // Data that doesn't compress is stored.
+        let mut at = 0;
+        loop {
+            let k = (raw.len() - at).min(65535);
+            w.put(if last && at + k == raw.len() { 1 } else { 0 }, 3);
+            w.align();
+            w.put(k as u32, 16);
+            w.put(65535 - k as u32, 16);
+            w.out.extend_from_slice(&raw[at..at + k]);
+            at += k;
+            if at == raw.len() { return; }
+        }
+    }
+    w.put(if last { 5 } else { 4 }, 3);
+    w.put(nl as u32 - 257, 5);
+    w.put(nd as u32 - 1, 5);
+    w.put(nc as u32 - 4, 4);
+    for k in 0..nc { w.put(cl[ORDER[k]] as u32, 3); }
+    let cc = codes(&cl);
+    for r in &runs { w.put(cc[r.0], cl[r.0] as u32); if r.1 > 0 { w.put(r.2, r.1); } }
+    let lc = codes(&ll);
+    let dc = codes(&dl);
+    for &(a, d) in tokens {
+        if d == 0 { w.put(lc[a as usize], ll[a as usize] as u32); continue; }
+        let (sym, e, x) = length_code(a as usize);
+        w.put(lc[sym], ll[sym] as u32);
+        if e > 0 { w.put(x, e); }
+        let (sym, e, x) = distance_code(d as usize);
+        w.put(dc[sym], dl[sym] as u32);
+        if e > 0 { w.put(x, e); }
+    }
+    w.put(lc[256], ll[256] as u32);
+}
+
+fn key(d: &[u8], i: usize) -> usize {
+    let v = d[i] as u32 | (d[i + 1] as u32) << 8 | (d[i + 2] as u32) << 16;
+    (v.wrapping_mul(0x9E3779B1) >> (32 - HASH_BITS as u32)) as usize
+}
+
+pub fn deflate(d: &[u8]) -> Vec<u8> {
+    let mut w = Bits { out: Vec::with_capacity(d.len() / 2 + 64), acc: 0, n: 0 };
+    // Positions are stored plus one, so that zero means none.
+    let mut head: Vec<u32> = vec![0; 1 << HASH_BITS];
+    let mut prev: Vec<u32> = vec![0; WINDOW];
+    let mut tokens: Vec<(u16, u16)> = Vec::with_capacity(BLOCK);
+    let mut from = 0;
+    let mut i = 0;
+    let mut held: (usize, usize) = (0, 0); // the match at i - 1 that may still lose to a longer one
+    let mut waiting = false;
+    while i < d.len() {
+        let mut best = (0usize, 0usize);
+        if i + 3 <= d.len() {
+            let h = key(d, i);
+            let mut at = head[h] as usize;
+            let most = (d.len() - i).min(258);
+            let mut tries = if held.0 >= 32 { 8 } else { 64 };
+            if held.0 < 128 {
+                let mut need = held.0.max(2);
+                while at > 0 && i - (at - 1) <= WINDOW - 1 && tries > 0 {
+                    let p = at - 1;
+                    if need < most && d[p + need] == d[i + need] && d[p] == d[i] && d[p + 1] == d[i + 1] {
+                        let mut k = 2;
+                        while k < most && d[p + k] == d[i + k] { k += 1; }
+                        if k > need { need = k; best = (k, i - p); if k == most { break; } }
+                    }
+                    let next = prev[p % WINDOW] as usize;
+                    if next >= at { break; }
+                    at = next;
+                    tries -= 1;
+                }
+                if best.0 == 3 && best.1 > 8192 { best = (0, 0); }
+            }
+            prev[i % WINDOW] = head[h];
+            head[h] = i as u32 + 1;
+        }
+        if waiting && held.0 >= 3 && best.0 <= held.0 {
+            tokens.push((held.0 as u16, held.1 as u16));
+            let end = i - 1 + held.0;
+            i += 1;
+            while i < end {
+                if i + 3 <= d.len() { let h = key(d, i); prev[i % WINDOW] = head[h]; head[h] = i as u32 + 1; }
+                i += 1;
+            }
+            waiting = false;
+            held = (0, 0);
+        } else {
+            if waiting { tokens.push((d[i - 1] as u16, 0)); }
+            held = best;
+            waiting = true;
+            i += 1;
+        }
+        if tokens.len() >= BLOCK - 2 && !waiting {
+            block(&mut w, &tokens, &d[from..i], false);
+            tokens.clear();
+            from = i;
+        }
+    }
+    if waiting { tokens.push((d[d.len() - 1] as u16, 0)); }
+    block(&mut w, &tokens, &d[from..], true);
+    w.align();
+    w.out
+}

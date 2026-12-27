@@ -1,0 +1,219 @@
+//! A small JSON value, parser and writer. Objects keep their order.
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum J {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
+}
+
+static NULL: J = J::Null;
+
+pub fn s(v: &str) -> J { J::Str(v.to_string()) }
+pub fn n(v: usize) -> J { J::Num(v as f64) }
+pub fn obj(items: Vec<(&str, J)>) -> J {
+    let mut out = Vec::new();
+    for (k, v) in items { out.push((k.to_string(), v)); }
+    J::Obj(out)
+}
+
+impl J {
+    pub fn get(&self, key: &str) -> &J {
+        if let J::Obj(items) = self {
+            for (k, v) in items { if k == key { return v; } }
+        }
+        &NULL
+    }
+    /// `at("a.b.c")` walks nested objects.
+    pub fn at(&self, path: &str) -> &J {
+        let mut cur = self;
+        for part in path.split('.') { cur = cur.get(part); }
+        cur
+    }
+    pub fn str(&self) -> &str { if let J::Str(v) = self { v.as_str() } else { "" } }
+    pub fn num(&self) -> f64 { if let J::Num(v) = self { *v } else { 0.0 } }
+    pub fn int(&self) -> i64 { self.num() as i64 }
+    pub fn bool(&self) -> bool { if let J::Bool(v) = self { *v } else { false } }
+    pub fn is_null(&self) -> bool { if let J::Null = self { true } else { false } }
+    pub fn arr(&self) -> &[J] { if let J::Arr(v) = self { v.as_slice() } else { &[] } }
+    pub fn items(&self) -> &[(String, J)] { if let J::Obj(v) = self { v.as_slice() } else { &[] } }
+    /// Moves a string out, leaving Null; response bodies are large, so they aren't copied.
+    pub fn take_str(&mut self, key: &str) -> String {
+        if let J::Obj(items) = self {
+            for (k, v) in items.iter_mut() {
+                if k.as_str() == key {
+                    let old = std::mem::replace(v, J::Null);
+                    if let J::Str(text) = old { return text; }
+                    return String::new();
+                }
+            }
+        }
+        String::new()
+    }
+    pub fn text(&self) -> String { let mut out = String::new(); self.write(&mut out); out }
+    pub fn write(&self, out: &mut String) {
+        match self {
+            J::Null => out.push_str("null"),
+            J::Bool(true) => out.push_str("true"),
+            J::Bool(false) => out.push_str("false"),
+            J::Num(v) => {
+                if *v == v.trunc() && v.abs() < 9.0e15 { out.push_str(&format!("{}", *v as i64)); }
+                else if v.is_finite() { out.push_str(&format!("{}", v)); }
+                else { out.push_str("null"); }
+            }
+            J::Str(v) => quote(v, out),
+            J::Arr(items) => {
+                out.push('[');
+                let mut first = true;
+                for item in items { if !first { out.push(','); } first = false; item.write(out); }
+                out.push(']');
+            }
+            J::Obj(items) => {
+                out.push('{');
+                let mut first = true;
+                for (k, v) in items { if !first { out.push(','); } first = false; quote(k, out); out.push(':'); v.write(out); }
+                out.push('}');
+            }
+        }
+    }
+}
+
+/// Writes a JSON string that is also safe inside `<script>` and as a JavaScript literal.
+pub fn quote(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 32 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub fn quoted(text: &str) -> String { let mut out = String::new(); quote(text, &mut out); out }
+
+#[derive(Drop)]
+struct Parser<'a> { b: &'a [u8], i: usize }
+
+pub fn parse(text: &[u8]) -> Result<J, String> {
+    let mut p = Parser { b: text, i: 0 };
+    let v = p.value(0)?;
+    p.space();
+    if p.i != p.b.len() { return Err(format!("extra text at byte {}", p.i)); }
+    Ok(v)
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> u8 { if self.i < self.b.len() { self.b[self.i] } else { 0 } }
+    fn space(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') { self.i += 1; }
+    }
+    fn word(&mut self, w: &str, v: J) -> Result<J, String> {
+        if self.b[self.i..].starts_with(w.as_bytes()) { self.i += w.len(); Ok(v) } else { Err(format!("bad word at byte {}", self.i)) }
+    }
+    fn value(&mut self, depth: usize) -> Result<J, String> {
+        if depth > 500 { return Err("nested too deeply".to_string()); }
+        self.space();
+        match self.peek() {
+            b'{' => {
+                self.i += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.peek() == b'}' { self.i += 1; return Ok(J::Obj(items)); }
+                loop {
+                    self.space();
+                    let k = self.string()?;
+                    self.space();
+                    if self.peek() != b':' { return Err(format!("no colon at byte {}", self.i)); }
+                    self.i += 1;
+                    let v = self.value(depth + 1)?;
+                    items.push((k, v));
+                    self.space();
+                    let c = self.peek();
+                    self.i += 1;
+                    if c == b'}' { return Ok(J::Obj(items)); }
+                    if c != b',' { return Err(format!("bad object at byte {}", self.i)); }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.peek() == b']' { self.i += 1; return Ok(J::Arr(items)); }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    let c = self.peek();
+                    self.i += 1;
+                    if c == b']' { return Ok(J::Arr(items)); }
+                    if c != b',' { return Err(format!("bad array at byte {}", self.i)); }
+                }
+            }
+            b'"' => Ok(J::Str(self.string()?)),
+            b't' => self.word("true", J::Bool(true)),
+            b'f' => self.word("false", J::Bool(false)),
+            b'n' => self.word("null", J::Null),
+            _ => {
+                let from = self.i;
+                while self.i < self.b.len() && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') { self.i += 1; }
+                let t = String::from_utf8_lossy(&self.b[from..self.i]).to_string();
+                match t.parse::<f64>() { Ok(v) => Ok(J::Num(v)), Err(_) => Err(format!("bad number at byte {}", from)) }
+            }
+        }
+    }
+    fn hex4(&mut self) -> Result<u32, String> {
+        if self.i + 4 > self.b.len() { return Err("short escape".to_string()); }
+        let mut v = 0u32;
+        for k in 0..4 {
+            let d = match self.b[self.i + k] { c @ b'0'..=b'9' => c - b'0', c @ b'a'..=b'f' => c - b'a' + 10, c @ b'A'..=b'F' => c - b'A' + 10, _ => return Err("bad escape".to_string()) };
+            v = v * 16 + d as u32;
+        }
+        self.i += 4;
+        Ok(v)
+    }
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek() != b'"' { return Err(format!("no string at byte {}", self.i)); }
+        self.i += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let from = self.i;
+            while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' { self.i += 1; }
+            out.extend_from_slice(&self.b[from..self.i]);
+            if self.i >= self.b.len() { return Err("string has no end".to_string()); }
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' { break; }
+            let e = self.peek();
+            self.i += 1;
+            match e {
+                b'n' => out.push(b'\n'), b'r' => out.push(b'\r'), b't' => out.push(b'\t'),
+                b'b' => out.push(8), b'f' => out.push(12),
+                b'u' => {
+                    let mut v = self.hex4()?;
+                    if (0xD800..0xDC00).contains(&v) && self.b[self.i..].starts_with(b"\\u") {
+                        let back = self.i;
+                        self.i += 2;
+                        let low = self.hex4()?;
+                        if (0xDC00..0xE000).contains(&low) { v = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00); } else { self.i = back; }
+                    }
+                    let ch = char::from_u32(v).unwrap_or('\u{FFFD}');
+                    out.extend_from_slice(ch.to_string().as_bytes());
+                }
+                0 => return Err("string has no end".to_string()),
+                other => out.push(other),
+            }
+        }
+        match String::from_utf8(out) { Ok(v) => Ok(v), Err(e) => Ok(String::from_utf8_lossy(&e.into_bytes()).to_string()) }
+    }
+}

@@ -1,0 +1,228 @@
+//! Prepares captured HTML and CSS: rewrites inline scripts, drops what would block a replay, and squeezes the text.
+//! URLs stay as they are; the runtime maps them when it writes the page, as it does for markup that scripts make.
+
+use crate::js;
+use crate::urls;
+
+#[derive(Clone, Debug, Drop)]
+pub struct Attr { pub name: String, pub value: String, pub from: usize, pub to: usize }
+
+pub fn decode(text: &str) -> String {
+    if !text.contains('&') { return text.to_string(); }
+    text.replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&apos;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&#x2F;", "/").replace("&#47;", "/").replace("&amp;", "&")
+}
+pub fn encode(text: &str) -> String { text.replace('&', "&amp;").replace('"', "&quot;") }
+
+/// Where the tag that starts at `from` ends (just after its `>`), and its attributes.
+pub fn tag(h: &str, from: usize) -> (usize, Vec<Attr>) {
+    let b = h.as_bytes();
+    let mut i = from + 1;
+    while i < b.len() && !(b[i] <= b' ' || b[i] == b'>' || (b[i] == b'/' && i > from + 1)) { i += 1; }
+    let mut attrs = Vec::new();
+    loop {
+        while i < b.len() && (b[i] <= b' ' || b[i] == b'/') { i += 1; }
+        if i >= b.len() { return (b.len(), attrs); }
+        if b[i] == b'>' { return (i + 1, attrs); }
+        let start = i;
+        i += 1;
+        while i < b.len() && b[i] > b' ' && b[i] != b'=' && b[i] != b'>' && b[i] != b'/' { i += 1; }
+        let name = h[start..i].to_ascii_lowercase();
+        let mut k = i;
+        while k < b.len() && b[k] <= b' ' { k += 1; }
+        let mut value = "";
+        if k < b.len() && b[k] == b'=' {
+            k += 1;
+            while k < b.len() && b[k] <= b' ' { k += 1; }
+            if k < b.len() && (b[k] == b'"' || b[k] == b'\'') {
+                let q = b[k];
+                let v = k + 1;
+                k = v;
+                while k < b.len() && b[k] != q { k += 1; }
+                value = &h[v..k];
+                i = (k + 1).min(b.len());
+            } else {
+                let v = k;
+                while k < b.len() && b[k] > b' ' && b[k] != b'>' { k += 1; }
+                value = &h[v..k];
+                i = k;
+            }
+        }
+        attrs.push(Attr { name, value: decode(value), from: start, to: i });
+    }
+}
+
+pub fn attr<'a>(attrs: &'a [Attr], name: &str) -> Option<&'a str> {
+    for a in attrs { if a.name == name { return Some(a.value.as_str()); } }
+    None
+}
+
+fn find_close(h: &str, name: &str, from: usize) -> usize {
+    let b = h.as_bytes();
+    let n = name.as_bytes();
+    let mut i = from;
+    while i + 2 + n.len() <= b.len() {
+        if b[i] == b'<' && b[i + 1] == b'/' && b[i + 2..i + 2 + n.len()].eq_ignore_ascii_case(n) { return i; }
+        i += 1;
+    }
+    b.len()
+}
+
+/// The base that a document's relative URLs are resolved against.
+pub fn base_of(h: &str, url: &str) -> String {
+    let b = h.as_bytes();
+    let mut i = 0;
+    while i + 6 < b.len() {
+        if b[i] == b'<' && b[i + 1..i + 5].eq_ignore_ascii_case(b"base") && b[i + 5] <= b' ' {
+            let (_, attrs) = tag(h, i);
+            if let Some(v) = attr(&attrs, "href") { if let Some(full) = urls::join(url, v) { return full; } }
+        }
+        i += 1;
+    }
+    url.to_string()
+}
+
+pub fn process(h: &str, url: &str, minify: bool, scripts: bool) -> String {
+    let base = base_of(h, url);
+    let b = h.as_bytes();
+    let mut out = String::with_capacity(h.len());
+    let mut i = 0;
+    let mut pre = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            let from = i;
+            while i < b.len() && b[i] != b'<' { i += 1; }
+            if minify && pre == 0 { squeeze(&h[from..i], &mut out); } else { out.push_str(&h[from..i]); }
+            continue;
+        }
+        if h[i..].starts_with("<!--") {
+            let end = match h[i + 4..].find("-->") { Some(k) => i + 4 + k + 3, None => b.len() };
+            // Frameworks find their place by comments (`<!--$-->`, `<!--lit-part Pz0gobCCM4E=-->`, `<!-- ko if: x -->`), so those
+            // that may be such marks stay. They also count nodes, so where scripts run, prose leaves an empty comment behind.
+            let first = if i + 4 < b.len() { b[i + 4] } else { b' ' };
+            if !minify || end - i < 24 || (end - i < 90 && first > b' ') || h[i + 4..].starts_with(" ko ") { out.push_str(&h[i..end]); }
+            else if scripts { out.push_str("<!---->"); }
+            i = end;
+            continue;
+        }
+        let next = if i + 1 < b.len() { b[i + 1] } else { 0 };
+        if !next.is_ascii_alphabetic() {
+            if next == b'/' || next == b'!' || next == b'?' {
+                let end = match h[i..].find('>') { Some(k) => i + k + 1, None => b.len() };
+                let close = h[i..end].to_ascii_lowercase();
+                if (close.starts_with("</pre") || close.starts_with("</textarea")) && pre > 0 { pre -= 1; }
+                out.push_str(&h[i..end]);
+                i = end;
+            } else { out.push('<'); i += 1; }
+            continue;
+        }
+        let mut k = i + 1;
+        while k < b.len() && b[k] > b' ' && b[k] != b'>' && b[k] != b'/' { k += 1; }
+        let name = h[i + 1..k].to_ascii_lowercase();
+        let (end, attrs) = tag(h, i);
+        if name == "meta" {
+            let equiv = attr(&attrs, "http-equiv").unwrap_or("").to_ascii_lowercase();
+            if equiv.starts_with("content-security-policy") || equiv == "x-frame-options" || equiv == "origin-trial" || (equiv == "refresh" && !scripts) { i = end; continue; }
+        }
+        if name == "pre" || name == "textarea" { pre += 1; }
+        let raw = matches!(name.as_str(), "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes");
+        let close = if raw { find_close(h, &name, end) } else { end };
+        if name == "script" && !scripts {
+            i = match h[close..].find('>') { Some(k) => close + k + 1, None => b.len() };
+            continue;
+        }
+        // The tag, with event handlers rewritten and integrity hashes dropped, since the text they cover changes.
+        let mut at = i;
+        for a in &attrs {
+            let drop = a.name == "integrity" || a.name == "nonce" || a.name == "crossorigin" || (!scripts && a.name.starts_with("on"));
+            let handler = a.name.starts_with("on") && (a.value.contains("location") || a.value.contains("postMessage"));
+            if drop { out.push_str(&h[at..a.from]); at = a.to; }
+            else if handler {
+                out.push_str(&h[at..a.from]);
+                out.push_str(&format!("{}=\"{}\"", a.name, encode(&js::rewrite(&a.value, &base, false).code)));
+                at = a.to;
+            }
+        }
+        out.push_str(&h[at..end]);
+        i = end;
+        if !raw { continue; }
+        let text = &h[end..close];
+        if name == "script" {
+            let kind = attr(&attrs, "type").unwrap_or("").to_ascii_lowercase();
+            if kind.is_empty() || kind == "module" || kind.contains("javascript") || kind.contains("ecmascript") { out.push_str(&js::rewrite(text, &base, minify).code); }
+            else { out.push_str(text); }
+        } else if name == "style" && minify { out.push_str(&css(text)); }
+        else { out.push_str(text); }
+        i = close;
+    }
+    out
+}
+
+/// Shortens the space between tags. Space within text stays: a style may show it, and scripts may compare it.
+fn squeeze(text: &str, out: &mut String) {
+    let bare = text.bytes().all(|c| c == b' ' || c == b'\n' || c == b'\t' || c == b'\r');
+    if bare && text.contains('\n') { out.push('\n'); } else { out.push_str(text); }
+}
+
+/// Drops comments and needless space from CSS. Strings and `url(..)` are copied as they are.
+pub fn css(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(b.len());
+        } else if c == b'"' || c == b'\'' {
+            let from = i;
+            i += 1;
+            while i < b.len() && b[i] != c { if b[i] == b'\\' { i += 1; } i += 1; }
+            i = (i + 1).min(b.len());
+            out.extend_from_slice(&b[from..i]);
+        } else if c == b'(' && out.len() >= 3 && out[out.len() - 3..].eq_ignore_ascii_case(b"url") {
+            let from = i;
+            i += 1;
+            while i < b.len() && b[i] <= b' ' { i += 1; }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') { out.push(b'('); continue; }
+            while i < b.len() && b[i] != b')' { if b[i] == b'\\' { i += 1; } i += 1; }
+            i = i.min(b.len());
+            out.extend_from_slice(&b[from..i]);
+        } else if c <= b' ' {
+            while i < b.len() && b[i] <= b' ' { i += 1; }
+            let before = if out.is_empty() { b'{' } else { out[out.len() - 1] };
+            let after = if i < b.len() { b[i] } else { b'}' };
+            if !matches!(before, b'{' | b'}' | b';' | b',' | b' ') && !matches!(after, b'{' | b'}' | b';' | b',') { out.push(b' '); }
+        } else {
+            if c == b'}' && !out.is_empty() && out[out.len() - 1] == b';' { let _ = out.pop(); }
+            out.push(c);
+            i += 1;
+        }
+    }
+    match String::from_utf8(out) { Ok(v) => v, Err(_) => text.to_string() }
+}
+
+/// Every `url(..)` and `@import` of a style sheet, as written.
+pub fn css_links(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && b[i..].starts_with(b"/*") { i = match text[i + 2..].find("*/") { Some(k) => i + k + 4, None => b.len() }; continue; }
+        let import = b[i] == b'@' && b[i..].len() > 8 && b[i..i + 7].eq_ignore_ascii_case(b"@import");
+        let url = (b[i] == b'u' || b[i] == b'U') && b[i..].len() > 4 && b[i..i + 4].eq_ignore_ascii_case(b"url(");
+        if !import && !url { i += 1; continue; }
+        i += if import { 7 } else { 4 };
+        while i < b.len() && b[i] <= b' ' { i += 1; }
+        if i >= b.len() { break; }
+        let q = b[i];
+        let (from, end) = if q == b'"' || q == b'\'' { (i + 1, q) } else if import { continue; } else { (i, b')') };
+        i = from;
+        while i < b.len() && b[i] != end { if b[i] == b'\\' { i += 1; } i += 1; }
+        i = i.min(b.len());
+        let link = text.get(from..i).unwrap_or("").trim().to_string();
+        if !link.is_empty() && !link.starts_with("data:") && !link.starts_with('#') { out.push(link); }
+    }
+    out
+}

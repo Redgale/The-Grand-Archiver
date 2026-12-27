@@ -1,0 +1,286 @@
+//! The app's window: a page served to this computer only, shown by a browser without its usual frame.
+
+use crate::browser;
+use crate::bundle;
+use crate::capture::{say, Progress, Settings, Shared};
+use crate::json::{self, J};
+use crate::net::{self, Request};
+use crate::urls::Scope;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PAGE: &str = include_str!("ui/index.html");
+
+#[derive(Drop)]
+struct App { token: String, port: u16, progress: Shared, folder: Mutex<PathBuf>, seen: Mutex<Instant>, busy: Mutex<bool> }
+
+fn settings_file() -> PathBuf { browser::data_dir().join("settings.json") }
+
+fn load_folder() -> PathBuf {
+    if let Ok(text) = std::fs::read(settings_file()) {
+        if let Ok(j) = json::parse(&text) { let f = j.get("folder").str(); if !f.is_empty() { return PathBuf::from(f); } }
+    }
+    browser::home().join("Grand Archiver")
+}
+
+pub fn run() -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("can't listen: {}", e))?;
+    let port = listener.local_addr().map_err(|e| format!("{}", e))?.port();
+    let token = format!("{:016x}{:016x}", net::random(), net::random());
+    let url = format!("http://127.0.0.1:{}/?t={}", port, token);
+    let app = Arc::new(App { token, port, progress: Arc::new(Mutex::new(Progress::new())), folder: Mutex::new(load_folder()), seen: Mutex::new(Instant::now()), busy: Mutex::new(false) });
+    let a = app.clone();
+    std::thread::spawn(move || {
+        loop {
+            if let Ok((stream, _)) = listener.accept() { let a = a.clone(); std::thread::spawn(move || serve(&a, stream)); }
+        }
+    });
+    let found = browser::find_all();
+    let mut window = None;
+    if std::env::var("GRAND_ARCHIVER_NO_WINDOW").is_ok() { println!("{}", url); }
+    else {
+        for b in &found { if let Ok(c) = browser::open_window(b, &url) { window = Some(c); break; } }
+        if window.is_none() { browser::open_with_system(&url)?; }
+    }
+    let begun = Instant::now();
+    // Over when the window is closed. If another process took the window over, it is over once the page stops asking.
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let quiet = app.seen.lock().elapsed().as_secs();
+        let mut closed = false;
+        if let Some(c) = &mut window { if let Ok(Some(_)) = c.try_wait() { closed = true; } }
+        if closed && begun.elapsed().as_secs() > 6 && quiet >= 3 { break; }
+        if window.is_none() && quiet > 180 && !*app.busy.lock() { break; }
+    }
+    app.progress.lock().cancel = true;
+    let end = Instant::now() + Duration::from_secs(12);
+    while *app.busy.lock() && Instant::now() < end { std::thread::sleep(Duration::from_millis(100)); }
+    Ok(())
+}
+
+fn serve(app: &Arc<App>, mut s: TcpStream) {
+    let r = match net::read_request(&mut s) { Some(r) => r, None => return };
+    // Only this address may be asked for, so that no website can reach the app under a name of its own.
+    let host = r.header("host").to_string();
+    if host != format!("127.0.0.1:{}", app.port) { net::respond(&mut s, "403 Forbidden", "text/plain", "", b"no"); return; }
+    if r.method == "GET" && r.path == "/" {
+        net::respond(&mut s, "200 OK", "text/html; charset=utf-8", "Content-Security-Policy: default-src 'self' 'unsafe-inline'; img-src data:; frame-ancestors 'none'\r\nReferrer-Policy: no-referrer\r\n", PAGE.as_bytes());
+        return;
+    }
+    if r.method != "POST" || r.header("x-token") != app.token { net::respond(&mut s, "403 Forbidden", "application/json", "", b"{\"error\":\"not allowed\"}"); return; }
+    let out = match handle(app, &r) { Ok(j) => j, Err(e) => json::obj(vec![("error", json::s(&e))]) };
+    net::respond(&mut s, "200 OK", "application/json", "", out.text().as_bytes());
+}
+
+/// A name from the list, never a path to somewhere else.
+fn archive_path(app: &App, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") || !name.ends_with(".html") { return Err("no such archive".to_string()); }
+    let p = app.folder.lock().join(name);
+    if std::fs::metadata(&p).is_err() { return Err("that archive isn't there any more".to_string()); }
+    Ok(p)
+}
+
+fn handle(app: &Arc<App>, r: &Request) -> Result<J, String> {
+    let j = json::parse(&r.body)?;
+    *app.seen.lock() = Instant::now();
+    let ok = json::obj(vec![("ok", J::Bool(true))]);
+    match r.path.as_str() {
+        "/api/setup" => {
+            let mut list = Vec::new();
+            for b in browser::find_all() { list.push(json::s(&b)); }
+            Ok(json::obj(vec![("folder", json::s(&app.folder.lock().to_string_lossy())), ("browsers", J::Arr(list))]))
+        }
+        "/api/state" => {
+            let g = app.progress.lock();
+            let since = (j.get("since").int().max(0) as usize).min(g.log.len());
+            let mut log = Vec::new();
+            for l in &g.log[since..] { log.push(json::s(l)); }
+            Ok(json::obj(vec![("state", json::s(&g.state)), ("log", J::Arr(log)), ("next", json::n(g.log.len())), ("pages", json::n(g.pages)), ("queued", json::n(g.queued)), ("files", json::n(g.files)),
+                ("bytes", J::Num(g.bytes as f64)), ("size", J::Num(g.size as f64)), ("missed", json::n(g.missed))]))
+        }
+        "/api/library" => Ok(json::obj(vec![("items", J::Arr(library(&app.folder.lock())))])),
+        "/api/folder" => { set_folder(app, j.get("folder").str())?; Ok(ok) }
+        "/api/start" => { start(app, &j)?; Ok(ok) }
+        "/api/finish" => { app.progress.lock().finish = true; Ok(ok) }
+        "/api/cancel" => { app.progress.lock().cancel = true; Ok(ok) }
+        "/api/open" => { let p = archive_path(app, j.get("name").str())?; browser::open_with_system(&p.to_string_lossy())?; Ok(ok) }
+        "/api/serve" => {
+            let p = archive_path(app, j.get("name").str())?;
+            let (listener, url) = isolated()?;
+            std::thread::spawn(move || serve_file(listener, &p));
+            browser::open_with_system(&url)?;
+            Ok(ok)
+        }
+        "/api/reveal" => { let f = app.folder.lock().clone(); let _ = std::fs::create_dir_all(&f); browser::open_with_system(&f.to_string_lossy())?; Ok(ok) }
+        "/api/download" => {
+            claim(app)?;
+            let app = app.clone();
+            std::thread::spawn(move || {
+                { let mut g = app.progress.lock(); *g = Progress::new(); g.state = "downloading".to_string(); }
+                let result = download(&app.progress);
+                let failed = result.is_err();
+                if let Err(e) = result { say(&app.progress, &e); }
+                app.progress.lock().state = if failed { "failed".to_string() } else { "idle".to_string() };
+                *app.busy.lock() = false;
+            });
+            Ok(ok)
+        }
+        _ => Err("unknown request".to_string()),
+    }
+}
+
+fn claim(app: &App) -> Result<(), String> {
+    let mut b = app.busy.lock();
+    if *b { return Err("The last one is still under way.".to_string()); }
+    *b = true;
+    Ok(())
+}
+
+fn set_folder(app: &App, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() { return Err("Name a folder to save in.".to_string()); }
+    let p = if text.starts_with('~') { browser::home().join(text[1..].trim_start_matches(|c| c == '/' || c == '\\')) } else { PathBuf::from(text) };
+    if !p.is_absolute() { return Err("Give the whole path of the folder.".to_string()); }
+    std::fs::create_dir_all(&p).map_err(|e| format!("Can't use {}: {}", p.display(), e))?;
+    let _ = std::fs::create_dir_all(browser::data_dir());
+    let _ = std::fs::write(settings_file(), json::obj(vec![("folder", json::s(&p.to_string_lossy()))]).text().as_bytes());
+    *app.folder.lock() = p;
+    Ok(())
+}
+
+fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
+    let url = j.get("url").str().trim().to_string();
+    if url.is_empty() { return Err("Enter an address first.".to_string()); }
+    let mut set = Settings::new(&url);
+    set.scope = match j.get("scope").str() { "path" => Scope::Path, "host" => Scope::Host, "site" => Scope::Site, _ => Scope::Page };
+    set.manual = j.get("manual").bool();
+    set.max_pages = j.get("pages").int().clamp(1, 100000) as usize;
+    set.wait = j.get("wait").int().clamp(3, 600) as u64;
+    set.snapshot = j.get("snapshot").bool();
+    set.keep_links = j.get("links").bool();
+    set.live = j.get("live").bool();
+    set.minify = j.get("minify").bool();
+    for k in j.get("skip").arr() { if crate::skip::KINDS.contains(&k.str()) { set.skip.push(k.str().to_string()); } }
+    set.threads = match j.get("threads").str() { "on" => "on", "off" => "off", _ => "auto" }.to_string();
+    // Only a browser that was found may be started from here.
+    let wanted = j.get("browser").str().to_string();
+    if browser::find_all().contains(&wanted) { set.browser = wanted; }
+    set_folder(app, j.get("folder").str())?;
+    let full = if url.contains("://") { url } else { format!("https://{}", url) };
+    let name = bundle::file_name(&full);
+    let folder = app.folder.lock().clone();
+    let mut path = folder.join(name.as_str());
+    let mut k = 2;
+    while std::fs::metadata(&path).is_ok() { path = folder.join(format!("{} ({}).html", &name[..name.len() - 5], k)); k += 1; }
+    set.out = path.to_string_lossy().to_string();
+    claim(app)?;
+    { let mut g = app.progress.lock(); *g = Progress::new(); g.state = "running".to_string(); }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let result = crate::archive(set, &app.progress);
+        match result {
+            Ok(path) => say(&app.progress, &format!("Saved {}", path)),
+            Err(e) => {
+                let stopped = app.progress.lock().cancel;
+                if !stopped { say(&app.progress, &e); }
+                app.progress.lock().state = if stopped { "cancelled".to_string() } else { "failed".to_string() };
+            }
+        }
+        *app.busy.lock() = false;
+    });
+    Ok(())
+}
+
+/// The start of a file, which holds its title and, unless the archive is huge, its index.
+fn head(p: &Path, most: usize) -> String {
+    let mut f = match std::fs::File::open(p) { Ok(f) => f, Err(_) => return String::new() };
+    let mut buf = vec![0u8; most];
+    let mut n = 0;
+    while n < most { match f.read(&mut buf[n..]) { Ok(k) if k > 0 => n += k, _ => break } }
+    String::from_utf8_lossy(&buf[..n]).to_string()
+}
+
+fn library(folder: &Path) -> Vec<J> {
+    let mut found: Vec<(u64, J)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for e in entries {
+            let e = match e { Ok(e) => e, Err(_) => continue };
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".html") { continue; }
+            let h = head(&e.path(), 16384);
+            if !h.contains("content=\"The Grand Archiver\"") { continue; }
+            let title = match (h.find("<title>"), h.find("</title>")) { (Some(a), Some(b)) if b > a => crate::html::decode(&h[a + 7..b]), _ => String::new() };
+            let isolated = h.contains("\"isolated\":true") || h.contains("\"threads\":\"on\"");
+            let m = match e.metadata() { Ok(m) => m, Err(_) => continue };
+            let when = match m.modified() { Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) { Ok(d) => d.as_secs(), Err(_) => 0 }, Err(_) => 0 };
+            found.push((when, json::obj(vec![("name", json::s(&name)), ("title", json::s(&title)), ("size", J::Num(m.len() as f64)), ("isolated", J::Bool(isolated))])));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (_, j) in found { out.push(j); }
+    out
+}
+
+pub fn isolated() -> Result<(TcpListener, String), String> {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("can't listen: {}", e))?;
+    let port = l.local_addr().map_err(|e| format!("{}", e))?.port();
+    Ok((l, format!("http://127.0.0.1:{}/", port)))
+}
+
+/// Serves one archive with the headers that let a browser share memory between threads, which a file can't ask for.
+pub fn serve_file(listener: TcpListener, path: &Path) {
+    loop {
+        let mut s = match listener.accept() { Ok((s, _)) => s, Err(_) => continue };
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let r = match net::read_request(&mut s) { Some(r) => r, None => return };
+            if r.method != "GET" || r.path != "/" { net::respond(&mut s, "404 Not Found", "text/plain", "", b"not found"); return; }
+            let mut f = match std::fs::File::open(&path) { Ok(f) => f, Err(_) => { net::respond(&mut s, "404 Not Found", "text/plain", "", b"not found"); return; } };
+            let size = match f.metadata() { Ok(m) => m.len(), Err(_) => return };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", size);
+            if s.write_all(head.as_bytes()).is_err() { return; }
+            let mut chunk = vec![0u8; 1 << 18];
+            loop { match f.read(&mut chunk) { Ok(n) if n > 0 => if s.write_all(&chunk[..n]).is_err() { return; }, _ => return } }
+        });
+    }
+}
+
+fn tool(name: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut c = Command::new(name);
+    for a in args { c.arg(*a); }
+    let o = c.stdin(Stdio::null()).output().map_err(|e| format!("can't run {}: {}", name, e))?;
+    if !o.status.success() { return Err(format!("{} failed: {}", name, String::from_utf8_lossy(&o.stderr).trim())); }
+    Ok(o.stdout)
+}
+
+/// Gets Chrome for Testing from Google, with the tools that Windows and Linux bring along.
+pub fn download(progress: &Shared) -> Result<(), String> {
+    let place = if browser::is_windows() { "win64" } else { "linux64" };
+    say(progress, "Looking up the current version");
+    let list = json::parse(&tool("curl", &["-fsSL", "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"])?)?;
+    let mut url = String::new();
+    for d in list.at("channels.Stable.downloads.chrome").arr() { if d.get("platform").str() == place { url = d.get("url").str().to_string(); } }
+    if !url.starts_with("https://") { return Err("found no Chromium for this system".to_string()); }
+    let dir = browser::data_dir().join("browser");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {}", dir.display(), e))?;
+    let zip = dir.join("download.zip");
+    let zip_text = zip.to_string_lossy().to_string();
+    let dir_text = dir.to_string_lossy().to_string();
+    say(progress, &format!("Downloading {}", url));
+    tool("curl", &["-fL", "--retry", "3", "-o", &zip_text, &url])?;
+    say(progress, "Unpacking it");
+    // Windows brings a tar that reads zip files; most Linux systems have unzip.
+    let done = if browser::is_windows() { tool("tar", &["-xf", &zip_text, "-C", &dir_text]) } else {
+        tool("unzip", &["-qo", &zip_text, "-d", &dir_text]).or_else(|_| tool("bsdtar", &["-xf", &zip_text, "-C", &dir_text])).or_else(|_| tool("python3", &["-I", "-m", "zipfile", "-e", &zip_text, &dir_text]))
+    };
+    let _ = std::fs::remove_file(&zip);
+    done.map(|_| ())?;
+    if !browser::is_windows() { let _ = tool("chmod", &["-R", "u+rwX,go+rX", &dir_text]); let _ = tool("chmod", &["+x", &dir.join("chrome-linux64/chrome").to_string_lossy(), &dir.join("chrome-linux64/chrome_crashpad_handler").to_string_lossy()]); }
+    say(progress, "Chromium is ready");
+    Ok(())
+}

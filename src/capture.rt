@@ -1,0 +1,570 @@
+//! Visits pages in a real browser and keeps everything that they load.
+
+use crate::browser::{Browser, Event};
+use crate::codec;
+use crate::html;
+use crate::json::{self, J};
+use crate::scrape;
+use crate::skip;
+use crate::urls::{self, Scope};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Drop)]
+pub struct Settings {
+    pub url: String,
+    pub scope: Scope,
+    pub max_pages: usize,
+    pub wait: u64,          // the most seconds to wait for a page to settle
+    pub manual: bool,       // show the browser, and record until the user says stop
+    pub play: bool,         // click a game or a player once, so that it loads the rest
+    pub snapshot: bool,     // keep the page as it looks, without its scripts
+    pub minify: bool,
+    pub threads: String,    // fake SharedArrayBuffer: auto, on or off
+    pub live: bool,         // let the archive use the network for what it doesn't have
+    pub keep_links: bool,   // links that lead out of the archive still work
+    pub skip: Vec<String>,  // kinds of files to leave out, of skip::KINDS
+    pub browser: String,
+    pub out: String,
+}
+
+impl Settings {
+    pub fn new(url: &str) -> Settings {
+        Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, snapshot: false, minify: true,
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), browser: String::new(), out: String::new() }
+    }
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Progress {
+    pub state: String, // idle, running, recording, packing, done, failed, cancelled
+    pub log: Vec<String>,
+    pub pages: usize,
+    pub queued: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub finish: bool,
+    pub cancel: bool,
+    pub out: String,
+    pub size: u64,
+    pub missed: usize,
+}
+
+impl Progress {
+    pub fn new() -> Progress { Progress { state: "idle".to_string(), log: Vec::new(), pages: 0, queued: 0, files: 0, bytes: 0, finish: false, cancel: false, out: String::new(), size: 0, missed: 0 } }
+}
+
+pub type Shared = Arc<Mutex<Progress>>;
+
+pub fn say(p: &Shared, text: &str) {
+    let mut g = p.lock();
+    if g.log.len() > 5000 { let _ = g.log.remove(0); }
+    g.log.push(text.to_string());
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Res {
+    pub url: String, pub method: String, pub post: String, pub kind: String, pub status: usize,
+    pub mime: String, pub headers: Vec<(String, String)>, pub redirect: String, pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Page { pub url: String, pub title: String }
+
+#[derive(Drop)]
+pub struct Capture { pub res: Vec<Res>, pub pages: Vec<Page>, pub isolated: bool, pub agent: String, pub missed: Vec<String> }
+
+#[derive(Clone, Drop)]
+struct Flight { res: Res, session: String, started: Instant, answered: bool }
+
+/// Advertising and counting never stop on many sites, so nothing waits for them.
+fn noise(url: &str, kind: &str) -> bool { kind == "Ping" || kind == "Preflight" || crate::bundle::tracks(url) }
+
+const SHORT: Duration = Duration::from_secs(15);
+
+const SCROLL: &str = "(async()=>{const s=()=>document.scrollingElement||document.body,t=Date.now();document.querySelectorAll('[loading=lazy]').forEach(e=>e.loading='eager');if(!s())return;const y0=s().scrollTop;for(let y=0;y<s().scrollHeight&&Date.now()-t<9000;y+=innerHeight*.8){scrollTo({top:y,behavior:'instant'});await new Promise(r=>setTimeout(r,90))}scrollTo({top:y0,behavior:'instant'})})()";
+
+/// What the page refers to but may not have loaded, such as images for other screen sizes.
+const HARVEST: &str = r#"(()=>{const A=new Set,L=new Set,add=(u,b)=>{try{const x=new URL(u,b||document.baseURI);if(/^https?:$/.test(x.protocol)){x.hash='';A.add(x.href)}}catch{}},
+set=s=>{for(const m of (s||'').matchAll(/\s*([^\s,][^\s]*[^\s,])(?:\s+[^,]*)?(?:,|$)/g))add(m[1])},
+walk=d=>{for(const e of d.querySelectorAll('*')){const g=n=>e.getAttribute(n);switch(e.localName){
+case'img':case'source':case'video':case'audio':case'track':case'embed':case'input':case'script':if(g('src'))add(g('src'));if(g('srcset'))set(g('srcset'));if(g('poster'))add(g('poster'));break;
+case'link':if(/stylesheet|icon|preload|manifest/i.test(e.rel)&&g('href'))add(g('href'));if(g('imagesrcset'))set(g('imagesrcset'));break;
+case'object':if(g('data'))add(g('data'));break;
+case'image':case'use':{const h=g('href')||g('xlink:href');if(h&&h[0]!='#')add(h);break}
+case'a':case'area':if(e.href&&/^https?:/.test(e.href))L.add(e.href);break}
+for(const n of['data-src','data-original','data-lazy-src','data-bg'])if(g(n)&&/^(https?:)?\/|\.(png|jpe?g|webp|gif|avif|svg)/i.test(g(n)))add(g(n));if(g('data-srcset'))set(g('data-srcset'));
+const st=g('style');if(st)for(const m of st.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/g))if(!/^(data|blob):|^#/.test(m[2]))add(m[2]);
+if(e.shadowRoot)walk(e.shadowRoot)}};
+walk(document);
+const css=[...document.querySelectorAll('style')].map(e=>e.textContent).join('\n').slice(0,4e6);
+return JSON.stringify({url:location.href,title:document.title,isolated:!!self.crossOriginIsolated,assets:[...A].slice(0,4000),links:[...L].slice(0,20000),css})})()"#;
+
+/// The page as it is now, as markup. State that markup doesn't hold (form values, canvases, scroll) is written into it.
+const FREEZE: &str = r#"(()=>{const live=[...document.querySelectorAll('*')],copy=document.documentElement.cloneNode(true),twin=[document.documentElement,...copy.querySelectorAll('*')].length?[copy,...copy.querySelectorAll('*')]:[];
+const all=[document.documentElement,...document.documentElement.querySelectorAll('*')];
+all.forEach((e,i)=>{const c=twin[i];if(!c)return;const n=e.localName;
+if(n=='input'){if(e.type=='checkbox'||e.type=='radio')c.toggleAttribute('checked',e.checked);else if(e.type!='password'&&e.type!='file')c.setAttribute('value',e.value)}
+if(n=='textarea')c.textContent=e.value;if(n=='option')c.toggleAttribute('selected',e.selected);
+if(n=='canvas')try{const m=document.createElement('img');m.src=e.toDataURL();for(const a of e.attributes)if(a.name!='src')m.setAttribute(a.name,a.value);m.style.width=e.clientWidth+'px';m.style.height=e.clientHeight+'px';c.replaceWith(m)}catch{}
+if(n=='style'&&e.sheet&&!e.textContent.trim())try{c.textContent=[...e.sheet.cssRules].map(r=>r.cssText).join('\n')}catch{}
+if((n=='img')&&e.currentSrc&&!/^(blob|data):/.test(e.currentSrc)){c.setAttribute('src',e.currentSrc);c.removeAttribute('srcset')}
+if(e.shadowRoot){const t=document.createElement('template');t.setAttribute('shadowrootmode','open');t.innerHTML=e.shadowRoot.innerHTML+[...(e.shadowRoot.adoptedStyleSheets||[])].map(s=>{try{return'<style>'+[...s.cssRules].map(r=>r.cssText).join('\n')+'</style>'}catch{return''}}).join('');c.prepend(t)}});
+const ad=[...(document.adoptedStyleSheets||[])].map(s=>{try{return[...s.cssRules].map(r=>r.cssText).join('\n')}catch{return''}}).join('\n');
+if(ad){const s=document.createElement('style');s.textContent=ad;(copy.querySelector('head')||copy).append(s)}
+copy.querySelectorAll('script,noscript,link[rel=preload],link[rel=modulepreload],link[rel=prefetch]').forEach(e=>e.remove());
+return(document.doctype?'<!DOCTYPE '+document.doctype.name+(document.doctype.publicId?` PUBLIC "${document.doctype.publicId}" "${document.doctype.systemId}"`:'')+'>':'')+copy.outerHTML})()"#;
+
+/// Clicks the middle of the largest game, player or start button, but never a link.
+const PLAY_AT: &str = r#"(()=>{const seen=e=>{const r=e.getBoundingClientRect(),v=getComputedStyle(e).visibility!='hidden';return v&&r.width>30&&r.height>15&&r.bottom>0&&r.top<innerHeight?r:null};let best=null,size=0;
+for(const e of document.querySelectorAll('canvas,iframe,video')){const r=seen(e);if(r&&r.width*r.height>size&&r.width*r.height>40000){size=r.width*r.height;best=r}}
+for(const e of document.querySelectorAll('button,[role=button],#play,.play,[class*=play i]')){if(e.closest('a'))continue;const r=seen(e);if(r&&/^\W*(play|start|tap to|click to|continue)/i.test((e.innerText||e.ariaLabel||'').trim())){best=r;break}}
+if(!best)return'';const x=Math.min(innerWidth-5,Math.max(5,best.left+best.width/2)),y=Math.min(innerHeight-5,Math.max(5,best.top+best.height/2));const t=document.elementFromPoint(x,y);if(t&&t.closest('a[href]'))return'';return x+','+y})()"#;
+
+#[derive(Drop)]
+struct Worker {
+    b: Browser,
+    set: Settings,
+    progress: Shared,
+    cap: Capture,
+    index: HashSet<String>,
+    flights: HashMap<String, Flight>,
+    bodies: HashMap<usize, Res>,
+    whole: Vec<String>,       // to be fetched again, since the browser didn't keep all of it
+    tried: HashSet<String>,
+    guessed: HashSet<String>,
+    session: String,          // the page's own session
+    sessions: Vec<(String, String)>,
+    frame: String,
+    loaded: bool,
+    quiet: Instant,
+    visited: Vec<String>,     // documents that the main frame showed
+}
+
+pub fn key(method: &str, url: &str, post: &str) -> String {
+    if post.is_empty() { format!("{} {}", method, url) } else { format!("{} {} {:016x}", method, url, codec::hash(post.as_bytes())) }
+}
+
+fn headers(j: &J) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (k, v) in j.items() { out.push((k.to_ascii_lowercase(), v.str().to_string())); }
+    out
+}
+
+fn none() -> J { J::Obj(Vec::new()) }
+
+pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
+    let start = urls::parse(&set.url).ok_or_else(|| "that isn't an http or https address".to_string())?;
+    let mut b = Browser::start(&set.browser, !set.manual)?;
+    let version = match b.call("", "Browser.getVersion", none(), SHORT) { Ok(v) => v, Err(e) => { b.stop(); return Err(e); } };
+    say(progress, &format!("Using {}", version.get("product").str()));
+    let agent = version.get("userAgent").str().replace("HeadlessChrome", "Chrome");
+    let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
+    let mut w = Worker {
+        b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new() },
+        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), session: String::new(), sessions: Vec::new(),
+        frame: String::new(), loaded: false, quiet: Instant::now(), visited: Vec::new(),
+    };
+    let result = w.crawl(&start);
+    w.b.stop();
+    let Worker { cap, .. } = w;
+    result?;
+    if cap.pages.is_empty() { return Err("no page could be loaded".to_string()); }
+    Ok(cap)
+}
+
+impl Worker {
+    fn cancelled(&self) -> bool { self.progress.lock().cancel }
+    fn finished(&self) -> bool { let g = self.progress.lock(); g.finish || g.cancel }
+
+    fn crawl(&mut self, start: &urls::Url) -> Result<(), String> {
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        queue.push_back(start.text());
+        seen.insert(start.bare());
+        let mut count = 0;
+        let mut scope_from = start.clone();
+        while let Some(url) = queue.pop_front() {
+            if self.cancelled() { return Err("cancelled".to_string()); }
+            if count >= self.set.max_pages.max(1) { say(&self.progress, &format!("Stopped at {} pages; {} more were found", count, queue.len() + 1)); break; }
+            count += 1;
+            say(&self.progress, &format!("Opening {}", url));
+            { let mut g = self.progress.lock(); g.queued = queue.len(); }
+            match self.visit(&url) {
+                Ok(links) => {
+                    // A start address often redirects, for example to its `www.` host.
+                    if count == 1 { if let Some(p) = self.cap.pages.first() { if let Some(u) = urls::parse(&p.url) { scope_from = u; seen.insert(scope_from.bare()); } } }
+                    if self.set.scope != Scope::Page && !self.set.manual {
+                        for l in links {
+                            if let Some(u) = urls::parse(&l) {
+                                if (urls::in_scope(self.set.scope, &scope_from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && seen.insert(u.bare()) { queue.push_back(u.bare()); }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if count == 1 || e.contains("browser") { return Err(e); }
+                    say(&self.progress, &format!("Skipped {}: {}", url, e));
+                    self.cap.missed.push(url);
+                }
+            }
+            let mut g = self.progress.lock();
+            g.pages = self.cap.pages.len();
+            g.queued = queue.len();
+            if g.finish { break; }
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, method: &str, params: J) -> Result<J, String> { let s = self.session.clone(); self.b.call(&s, method, params, SHORT) }
+
+    fn evaluate(&mut self, session: &str, code: &str, wait: Duration) -> Result<J, String> {
+        let r = self.b.call(session, "Runtime.evaluate", json::obj(vec![("expression", json::s(code)), ("awaitPromise", J::Bool(true)), ("returnByValue", J::Bool(true)), ("userGesture", J::Bool(true))]), wait)?;
+        if !r.get("exceptionDetails").is_null() { return Err(r.at("exceptionDetails.exception.description").str().to_string()); }
+        Ok(r.at("result.value").clone())
+    }
+
+    fn enter(&mut self, session: &str, kind: &str) -> Result<(), String> {
+        self.sessions.push((session.to_string(), kind.to_string()));
+        self.b.post(session, "Network.enable", json::obj(vec![("maxTotalBufferSize", J::Num(1.0e9)), ("maxResourceBufferSize", J::Num(5.0e8)), ("maxPostDataSize", J::Num(1.0e6))]))?;
+        self.b.post(session, "Network.setBypassServiceWorker", json::obj(vec![("bypass", J::Bool(true))]))?;
+        let agent = self.cap.agent.clone();
+        self.b.post(session, "Network.setUserAgentOverride", json::obj(vec![("userAgent", json::s(&agent))]))?;
+        self.b.post(session, "Target.setAutoAttach", json::obj(vec![("autoAttach", J::Bool(true)), ("waitForDebuggerOnStart", J::Bool(true)), ("flatten", J::Bool(true))]))?;
+        if kind == "page" || kind == "iframe" { self.b.post(session, "Page.enable", none())?; }
+        self.b.post(session, "Runtime.runIfWaitingForDebugger", none())?;
+        Ok(())
+    }
+
+    fn event(&mut self, e: Event) -> Result<(), String> {
+        let p = &e.params;
+        // The request of a worker or of another site's frame starts in one session and ends in another.
+        let id = p.get("requestId").str().to_string();
+        match e.method.as_str() {
+            "Target.attachedToTarget" => {
+                let s = p.get("sessionId").str().to_string();
+                let kind = p.at("targetInfo.type").str().to_string();
+                self.enter(&s, &kind)?;
+            }
+            "Target.detachedFromTarget" => {
+                let s = p.get("sessionId").str().to_string();
+                self.sessions.retain(|x| x.0 != s);
+                self.flights.retain(|_, f| f.session != s);
+            }
+            "Page.loadEventFired" => if e.session == self.session { self.loaded = true; },
+            "Page.frameNavigated" => if e.session == self.session && p.at("frame.parentId").is_null() {
+                let u = p.at("frame.url").str().to_string();
+                if u.starts_with("http") { self.visited.push(u); }
+            },
+            "Page.javascriptDialogOpening" => { let _ = self.b.post(&e.session, "Page.handleJavaScriptDialog", json::obj(vec![("accept", J::Bool(true))]))?; }
+            "Network.requestWillBeSent" => {
+                let r = p.get("request");
+                let url = urls::strip_hash(r.get("url").str()).to_string();
+                if !p.get("redirectResponse").is_null() {
+                    if let Some(mut old) = self.flights.remove(&id) {
+                        old.res.status = p.at("redirectResponse.status").int() as usize;
+                        old.res.redirect = url.clone();
+                        old.res.headers = Vec::new();
+                        self.keep(old.res);
+                    }
+                }
+                if !url.starts_with("http") { return Ok(()); }
+                let kind = p.get("type").str().to_string();
+                if !noise(&url, &kind) { self.quiet = Instant::now(); }
+                let res = Res { url, method: r.get("method").str().to_string(), post: r.get("postData").str().to_string(), kind, status: 0, mime: String::new(), headers: Vec::new(), redirect: String::new(), body: Vec::new() };
+                self.flights.insert(id, Flight { res, session: e.session.clone(), started: Instant::now(), answered: false });
+            }
+            "Network.responseReceived" => if let Some(f) = self.flights.get_mut(&id) {
+                let r = p.get("response");
+                f.res.status = r.get("status").int() as usize;
+                f.res.mime = r.get("mimeType").str().to_string();
+                f.res.headers = headers(r.get("headers"));
+                f.answered = true;
+                f.session = e.session.clone();
+            },
+            "Network.loadingFinished" => if let Some(f) = self.flights.remove(&id) {
+                if !noise(&f.res.url, &f.res.kind) { self.quiet = Instant::now(); }
+                let mut r = f.res;
+                if self.index.contains(&key(&r.method, &r.url, &r.post)) { return Ok(()); }
+                if r.status == 206 || r.kind == "Media" { if r.method == "GET" { self.whole.push(r.url.clone()); } return Ok(()); }
+                if r.method == "HEAD" || r.status == 204 || r.status == 304 || r.method == "OPTIONS" { if r.status == 304 { r.status = 200; } self.keep(r); return Ok(()); }
+                let ask = self.b.post(&e.session, "Network.getResponseBody", json::obj(vec![("requestId", json::s(p.get("requestId").str()))]))?;
+                self.bodies.insert(ask, r);
+            },
+            "Network.loadingFailed" => if let Some(f) = self.flights.remove(&id) {
+                if !noise(&f.res.url, &f.res.kind) { self.quiet = Instant::now(); }
+                // Players stop a download once they have enough of it.
+                if f.answered && f.res.method == "GET" && f.res.status < 400 { self.whole.push(f.res.url.clone()); }
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, r: Res) {
+        if !self.index.insert(key(&r.method, &r.url, &r.post)) { return; }
+        let mut g = self.progress.lock();
+        g.files += 1;
+        g.bytes += r.body.len() as u64;
+        drop(g);
+        self.cap.res.push(r);
+    }
+
+    /// Handles everything that has come in, waiting at most `wait` for the first message.
+    fn turn(&mut self, wait: Duration) -> Result<(), String> {
+        self.b.pump(wait)?;
+        while let Some(e) = self.b.events.pop_front() { self.event(e)?; }
+        while let Some((id, r)) = self.b.replies.pop_front() {
+            if let Some(mut res) = self.bodies.remove(&id) {
+                self.quiet = Instant::now();
+                match r {
+                    Ok(mut j) => {
+                        let encoded = j.get("base64Encoded").bool();
+                        let text = j.take_str("body");
+                        // The browser decoded this as text, which spoils a binary file that was sent under a text type.
+                        let data = !matches!(res.kind.as_str(), "Document" | "Script" | "Stylesheet") && !res.mime.contains("json") && !utf8(&res);
+                        let spoiled = !encoded && res.method == "GET" && data && !text.is_ascii();
+                        if spoiled || (text.is_empty() && res.method == "GET" && has_length(&res)) { self.whole.push(res.url.clone()); }
+                        else { res.body = if encoded { codec::unb64(&text) } else { text.into_bytes() }; self.keep(res); }
+                    }
+                    Err(_) => if res.method == "GET" { self.whole.push(res.url.clone()); },
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn busy(&self) -> usize {
+        let mut n = self.bodies.len();
+        for (_, f) in &self.flights {
+            if !noise(&f.res.url, &f.res.kind) && !matches!(f.res.kind.as_str(), "EventSource" | "WebSocket" | "Ping" | "Media" | "CSPViolationReport") && f.started.elapsed().as_secs() < if f.answered { 60 } else { 12 } { n += 1; }
+        }
+        n
+    }
+
+    /// Waits until the network has been still for `still` milliseconds.
+    fn settle(&mut self, still: u64, most: Duration) -> Result<(), String> {
+        let end = Instant::now() + most;
+        self.quiet = Instant::now();
+        while Instant::now() < end && !self.finished() {
+            self.turn(Duration::from_millis(50))?;
+            if self.busy() == 0 && self.quiet.elapsed().as_millis() as u64 >= still { break; }
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, url: &str) -> Result<Vec<String>, String> {
+        let t = self.b.call("", "Target.createTarget", json::obj(vec![("url", json::s("about:blank"))]), SHORT)?;
+        let target = t.get("targetId").str().to_string();
+        let a = self.b.call("", "Target.attachToTarget", json::obj(vec![("targetId", json::s(&target)), ("flatten", J::Bool(true))]), SHORT)?;
+        self.session = a.get("sessionId").str().to_string();
+        self.sessions.clear();
+        self.flights.clear();
+        self.visited.clear();
+        self.loaded = false;
+        let result = self.record(url);
+        let _ = self.b.call("", "Target.closeTarget", json::obj(vec![("targetId", json::s(&target))]), SHORT);
+        self.b.events.clear();
+        self.b.replies.clear();
+        self.bodies.clear();
+        result
+    }
+
+    fn record(&mut self, url: &str) -> Result<Vec<String>, String> {
+        let s = self.session.clone();
+        self.enter(&s, "page")?;
+        let most = Duration::from_secs(self.set.wait.max(3));
+        let r = self.b.call(&s, "Page.navigate", json::obj(vec![("url", json::s(url))]), Duration::from_secs(60))?;
+        self.frame = r.get("frameId").str().to_string();
+        let failed = r.get("errorText").str().to_string();
+        if !failed.is_empty() { return Err(format!("can't open {} ({})", url, failed)); }
+        let begin = Instant::now();
+        while !self.loaded && begin.elapsed() < most && !self.finished() { self.turn(Duration::from_millis(50))?; }
+        if self.set.manual {
+            self.progress.lock().state = "recording".to_string();
+            say(&self.progress, "Recording. Use the site in the browser window, then press Finish.");
+            while !self.finished() { self.turn(Duration::from_millis(50))?; }
+            self.progress.lock().finish = false;
+            self.progress.lock().state = "running".to_string();
+            self.settle(500, Duration::from_secs(5))?;
+        } else {
+            // Loading and scrolling share the limit, and each press of play gets half of it again.
+            self.settle(1200, most.saturating_sub(begin.elapsed()).max(Duration::from_secs(2)))?;
+            let _ = self.evaluate(&s, SCROLL, SHORT);
+            self.settle(800, most.saturating_sub(begin.elapsed()).max(Duration::from_secs(4)))?;
+            if self.set.play && !self.set.snapshot && self.set.scope == Scope::Page { self.play(most / 2)?; }
+        }
+        if self.cancelled() { return Err("cancelled".to_string()); }
+        let mut links: Vec<String> = Vec::new();
+        let mut title = String::new();
+        let mut here = url.to_string();
+        let mut wanted: Vec<String> = Vec::new();
+        let sessions = self.sessions.clone();
+        for (id, kind) in &sessions {
+            if kind != "page" && kind != "iframe" { continue; }
+            let text = match self.evaluate(id, HARVEST, SHORT) { Ok(v) => v, Err(_) => continue };
+            let h = match json::parse(text.str().as_bytes()) { Ok(h) => h, Err(_) => continue };
+            for u in h.get("assets").arr() { wanted.push(u.str().to_string()); }
+            for l in html::css_links(h.get("css").str()) { if let Some(u) = urls::join(h.get("url").str(), &l) { wanted.push(u); } }
+            if h.get("isolated").bool() { self.cap.isolated = true; }
+            if *id == s {
+                title = h.get("title").str().to_string();
+                here = h.get("url").str().to_string();
+                for l in h.get("links").arr() { links.push(l.str().to_string()); }
+            }
+        }
+        if self.set.snapshot { self.freeze(&s, &here)?; }
+        self.complete(wanted)?;
+        // The address that the server answered for. Scripts may have changed the one that shows since.
+        let mut shown: Vec<String> = std::mem::take(&mut self.visited);
+        if self.set.snapshot || shown.is_empty() { shown = vec![here.clone()]; }
+        if !self.set.manual { let k = shown.len() - 1; let last = shown[k].clone(); shown = vec![last]; }
+        for u in shown {
+            let bare = urls::strip_hash(&u).to_string();
+            if !self.index.contains(&key("GET", &bare, "")) || self.cap.pages.iter().any(|p| p.url == bare) { continue; }
+            if let Some(r) = self.cap.res.iter().find(|r| r.url == bare && r.method == "GET") {
+                if r.status >= 400 { say(&self.progress, &format!("Note: {} answered with status {}", bare, r.status)); }
+            }
+            self.cap.pages.push(Page { url: bare, title: title.clone() });
+        }
+        Ok(links)
+    }
+
+    fn play(&mut self, most: Duration) -> Result<(), String> {
+        let s = self.session.clone();
+        for _ in 0..2 {
+            let at = match self.evaluate(&s, PLAY_AT, SHORT) { Ok(v) => v.str().to_string(), Err(_) => return Ok(()) };
+            let parts: Vec<&str> = at.split(',').collect();
+            if parts.len() != 2 { return Ok(()); }
+            let x = parts[0].parse::<f64>().unwrap_or(0.0);
+            let y = parts[1].parse::<f64>().unwrap_or(0.0);
+            say(&self.progress, "Pressing play, so that the rest loads");
+            for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+                let _ = self.b.post(&s, "Input.dispatchMouseEvent", json::obj(vec![("type", json::s(kind)), ("x", J::Num(x)), ("y", J::Num(y)), ("button", json::s(if kind == "mouseMoved" { "none" } else { "left" })), ("buttons", json::n(buttons)), ("clickCount", json::n(1))]))?;
+            }
+            // A page that starts something waits a moment before it asks for files.
+            let begin = Instant::now();
+            while begin.elapsed().as_millis() < 1500 { self.turn(Duration::from_millis(50))?; }
+            self.settle(2500, most)?;
+        }
+        Ok(())
+    }
+
+    fn freeze(&mut self, s: &str, here: &str) -> Result<(), String> {
+        let text = self.evaluate(s, FREEZE, Duration::from_secs(60))?;
+        let bare = urls::strip_hash(here).to_string();
+        self.cap.res.retain(|r| r.url != bare || r.method != "GET");
+        self.index.insert(key("GET", &bare, ""));
+        self.cap.res.push(Res { url: bare, method: "GET".to_string(), post: String::new(), kind: "Document".to_string(), status: 200, mime: "text/html".to_string(), headers: Vec::new(), redirect: String::new(), body: text.str().as_bytes().to_vec() });
+        Ok(())
+    }
+
+    /// Fetches what the page refers to and the browser didn't load, and what style sheets lead to.
+    fn complete(&mut self, first: Vec<String>) -> Result<(), String> {
+        let mut wanted = first;
+        wanted.append(&mut self.whole);
+        // Some never report their end here, such as a worker's own script, and others are still under way.
+        for (_, f) in &self.flights { if f.res.method == "GET" && !matches!(f.res.kind.as_str(), "EventSource" | "WebSocket" | "Ping" | "Document") { wanted.push(f.res.url.clone()); } }
+        let mut sheet = 0;
+        // Files that only a script names. Not having them is no failure, as they may not exist.
+        let mut maybe: Vec<String> = Vec::new();
+        let mut room = 1500usize;
+        for round in 0..6 {
+            let from = sheet;
+            while sheet < self.cap.res.len() {
+                let r = &self.cap.res[sheet];
+                if r.mime == "text/css" || r.kind == "Stylesheet" {
+                    let text = String::from_utf8_lossy(&r.body).to_string();
+                    for l in html::css_links(&text) { if let Some(u) = urls::join(&r.url, &l) { wanted.push(u); } }
+                }
+                else if r.kind == "Document" && r.status < 400 { wanted.append(&mut scrape::document(&String::from_utf8_lossy(&r.body), &r.url)); }
+                sheet += 1;
+            }
+            if !self.set.snapshot {
+                let mut have: HashMap<String, Vec<String>> = HashMap::new();
+                for r in &self.cap.res { if r.method == "GET" && r.status < 400 { let path = r.url.split('?').next().unwrap_or(""); have.entry(path.rsplit('/').next().unwrap_or("").to_string()).or_insert(Vec::new()).push(r.url.clone()); } }
+                for r in &self.cap.res[from..] {
+                    if r.status >= 400 || crate::bundle::tracks(&r.url) || !(r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("json") || r.url.contains(".json") || r.kind == "Document") { continue; }
+                    maybe.append(&mut scrape::siblings(&r.body, &r.url, &have));
+                    maybe.append(&mut scrape::sounds(&r.body, &have));
+                }
+            }
+            let mut list: Vec<String> = Vec::new();
+            for u in wanted.drain(..) {
+                let u = urls::strip_hash(&u).to_string();
+                if self.index.contains(&key("GET", &u, "")) || !self.tried.insert(u.clone()) { continue; }
+                // No need to download what gets left out anyway, except for images, whose size is needed.
+                let kind = skip::by_name(&u);
+                if kind != "images" && self.set.skip.iter().any(|k| k == kind) { self.keep(Res { url: u, method: "GET".to_string(), post: String::new(), kind: "Other".to_string(), status: 200, mime: String::new(), headers: Vec::new(), redirect: String::new(), body: Vec::new() }); continue; }
+                list.push(u);
+            }
+            for u in maybe.drain(..) {
+                let kind = skip::by_name(&u);
+                if self.set.skip.iter().any(|k| k == kind) { continue; }
+                if room > 0 && !self.index.contains(&key("GET", &u, "")) && self.tried.insert(u.clone()) { self.guessed.insert(u.clone()); list.push(u); room -= 1; }
+            }
+            if list.is_empty() { return Ok(()); }
+            say(&self.progress, &format!("Fetching {} more file{}{}", list.len(), if list.len() == 1 { "" } else { "s" }, if round > 0 { " that those need" } else { "" }));
+            for group in list.chunks(12) {
+                if self.cancelled() { return Err("cancelled".to_string()); }
+                self.fetch(group)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch(&mut self, group: &[String]) -> Result<(), String> {
+        let s = self.session.clone();
+        let mut asked: Vec<(usize, String)> = Vec::new();
+        for u in group {
+            let id = self.b.post(&s, "Network.loadNetworkResource", json::obj(vec![("frameId", json::s(&self.frame)), ("url", json::s(u)), ("options", json::obj(vec![("disableCache", J::Bool(false)), ("includeCredentials", J::Bool(true))]))]))?;
+            asked.push((id, u.clone()));
+        }
+        let end = Instant::now() + Duration::from_secs(60);
+        while !asked.is_empty() && Instant::now() < end && !self.cancelled() {
+            let mut k = 0;
+            while k < asked.len() {
+                let answer = match self.b.take(asked[k].0) { Some(a) => a, None => { k += 1; continue; } };
+                let (_, url) = asked.remove(k);
+                let r = match answer { Ok(j) => j.get("resource").clone(), Err(_) => J::Null };
+                let status = r.get("httpStatusCode").int() as usize;
+                let stream = r.get("stream").str().to_string();
+                if !r.get("success").bool() || stream.is_empty() || status >= 400 {
+                    if !stream.is_empty() { let _ = self.b.post(&s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?; }
+                    if !self.guessed.contains(&url) { self.cap.missed.push(url); }
+                    continue;
+                }
+                let mut body: Vec<u8> = Vec::new();
+                let mut good = true;
+                loop {
+                    let part = match self.b.call(&s, "IO.read", json::obj(vec![("handle", json::s(&stream)), ("size", json::n(1 << 20))]), Duration::from_secs(60)) { Ok(p) => p, Err(_) => { good = false; break; } };
+                    if part.get("base64Encoded").bool() { body.extend_from_slice(&codec::unb64(part.get("data").str())); } else { body.extend_from_slice(part.get("data").str().as_bytes()); }
+                    if part.get("eof").bool() { break; }
+                }
+                let _ = self.b.post(&s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?;
+                if !good { self.cap.missed.push(url); continue; }
+                let h = headers(r.get("headers"));
+                let mut mime = String::new();
+                for (n, v) in &h { if n == "content-type" { mime = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase(); } }
+                // Many servers answer with their front page for what they don't have.
+                if mime == "text/html" && self.guessed.contains(&url) { continue; }
+                let kind = if mime == "text/css" { "Stylesheet" } else { "Other" };
+                self.keep(Res { url, method: "GET".to_string(), post: String::new(), kind: kind.to_string(), status: 200, mime, headers: h, redirect: String::new(), body });
+            }
+            self.b.pump(Duration::from_millis(50))?;
+        }
+        for (_, u) in asked { self.cap.missed.push(u); }
+        Ok(())
+    }
+}
+
+fn utf8(r: &Res) -> bool {
+    for (k, v) in &r.headers { if k == "content-type" { return v.to_ascii_lowercase().contains("utf-8"); } }
+    false
+}
+
+fn has_length(r: &Res) -> bool {
+    for (k, v) in &r.headers { if k == "content-length" { return v != "0"; } }
+    false
+}
