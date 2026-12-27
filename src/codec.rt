@@ -3,6 +3,15 @@
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Bytes as they are, for a page in windows-1252, where each byte is a character. Only what the HTML parser would change
+/// (NUL, carriage return) or take for a tag is written as two.
+pub fn plain(data: &[u8], out: &mut Vec<u8>) {
+    out.reserve(data.len() + data.len() / 50);
+    for &c in data {
+        if c == 0 || c == 13 || c == b'<' || c == 27 { out.push(27); out.push(c + 64); } else { out.push(c); }
+    }
+}
+
 pub fn b64(data: &[u8]) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(data.len() / 3 * 4 + 4);
     let mut i = 0;

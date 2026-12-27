@@ -20,6 +20,8 @@ From a terminal:
 
 To make a file smaller, leave kinds of files out, under **More options** in the app or with `--skip images,video,audio,fonts,styles,text`. Images are replaced by blank ones of the same size and sounds by silence, so that layouts and games hold together. `text` means JSON, XML, plain text and subtitles, which many games need; the words on the page always stay. Files written into the page or a style sheet itself (`data:` addresses, inline styles) stay too. With `--live`, what was left out is loaded from the internet.
 
+Files are in the archive as raw bytes, which a web page can hold if it is in the windows-1252 encoding; that saves a quarter against base64. Don't edit or paste such a file as text. `--base64` makes one that survives that.
+
 ## What an archive does
 
 - It makes no requests. The file has a content policy that blocks the network, unless you choose `--live`.
@@ -60,6 +62,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
     node skip.mjs       # leaving out kinds of files
+    node bytes.mjs      # files as raw bytes, under several encodings
     node gui.mjs        # the app's window
     node js-corpus.mjs FILE.js...            # rewritten scripts keep their meaning
     RUNTIME=1 node js-corpus.mjs FILE.js...  # the same for the runtime's rewriter

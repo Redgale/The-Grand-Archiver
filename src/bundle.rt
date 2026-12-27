@@ -1,4 +1,4 @@
-//! Writes a capture as one HTML file: a loader, the runtime, an index in JSON, and each file compressed in base64.
+//! Writes a capture as one HTML file: a loader, the runtime, an index in JSON, and each file compressed, as raw bytes or in base64.
 
 use crate::capture::{say, Capture, Res, Settings, Shared};
 use crate::codec;
@@ -146,23 +146,26 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
     let mut w = BufWriter::with_capacity(1 << 20, f);
     let csp = if set.live { "" } else { "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src data: blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; form-action 'none'; base-uri *\">" };
     let mut ok = Ok(());
-    let head = LOADER.replace("{{TITLE}}", &html::encode(&title).replace('<', "&lt;")).replace("{{CSP}}", csp);
+    let head = LOADER.replace("{{TITLE}}", &ascii(&html::encode(&title).replace('<', "&lt;"), false)).replace("{{CSP}}", csp).replace("{{CHARSET}}", if set.base64 { "utf-8" } else { "windows-1252" })
+        .replace("{{AGAIN}}", if set.base64 { "" } else { "<script>if(document.characterSet!='windows-1252')__ga_again=fetch(location.href).then(r=>r.arrayBuffer())</script>" });
     let (before, after) = match head.find("{{DATA}}") { Some(i) => (&head[..i], &head[i + 8..]), None => (head.as_str(), "") };
-    let mut put = |w: &mut BufWriter<std::fs::File>, text: &str| { if ok.is_ok() { ok = w.write_all(text.as_bytes()).map_err(|e| format!("can't write the archive: {}", e)); } };
-    put(&mut w, before);
-    put(&mut w, "<script type=\"application/json\" id=\"ga-index\">");
-    put(&mut w, &index.text());
-    put(&mut w, "</script>\n");
+    let mut put = |w: &mut BufWriter<std::fs::File>, b: &[u8]| { if ok.is_ok() { ok = w.write_all(b).map_err(|e| format!("can't write the archive: {}", e)); } };
+    put(&mut w, before.as_bytes());
+    put(&mut w, "<script type=\"application/json\" id=\"ga-index\">".as_bytes());
+    put(&mut w, &ascii(&index.text(), true).as_bytes());
+    put(&mut w, "</script>\n".as_bytes());
     for (i, b) in blobs.iter().enumerate() {
-        put(&mut w, &format!("<script type=\"text/plain\" id=\"ga-{}\">", i));
+        put(&mut w, format!("<script type=\"text/plain\" id=\"ga-{}\"{}>", i, if set.base64 { "" } else { " data-raw" }).as_bytes());
         // In pieces that base64 joins without padding.
-        for piece in (if b.deflated { &b.packed } else { &b.raw }).chunks(3 << 18) { put(&mut w, &codec::b64(piece)); }
-        put(&mut w, "</script>\n");
+        for piece in (if b.deflated { &b.packed } else { &b.raw }).chunks(3 << 18) {
+            if set.base64 { put(&mut w, codec::b64(piece).as_bytes()); } else { let mut o = Vec::new(); codec::plain(piece, &mut o); put(&mut w, &o); }
+        }
+        put(&mut w, "</script>\n".as_bytes());
     }
     let runtime = js::rewrite(RUNTIME, "", true).code;
     let threads = js::rewrite(THREADS, "", true).code;
     let after = after.replace("{{RUNTIME}}", &format!("{}\n{}", threads, runtime));
-    put(&mut w, &after);
+    put(&mut w, after.as_bytes());
     drop(put);
     if ok.is_ok() { ok = w.flush().map_err(|e| format!("can't write the archive: {}", e)); }
     drop(w);
@@ -171,6 +174,17 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
     std::fs::rename(&part, path).map_err(|e| format!("can't write {}: {}", path, e))?;
     let size = match std::fs::metadata(path) { Ok(m) => m.len(), Err(_) => 0 };
     Ok(size)
+}
+
+/// Writes what isn't ASCII as JSON or HTML escapes, so that the page's encoding doesn't matter.
+fn ascii(text: &str, json: bool) -> String {
+    let mut o = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if c.is_ascii() { o.push(c); }
+        else if json { let mut b = [0u16; 2]; for u in c.encode_utf16(&mut b).iter() { o.push_str(&format!("\\u{:04x}", *u)); } }
+        else { o.push_str(&format!("&#{};", c as u32)); }
+    }
+    o
 }
 
 /// `example.com-games-chess.html`, from an address.

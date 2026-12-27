@@ -47,7 +47,7 @@ function GA_archive(index, blobs) {
   A.toURL = e => {
     let u = A.urls.get(e);
     if (u) return u;
-    if (e.d == 3) { A.urls.set(e, 'data:text/css,'); u = make(new Blob([A.css(A.text(e), e.u)], {type: 'text/css'})); }
+    if (e.d == 3) { A.urls.set(e, 'data:text/css,'); u = make(new Blob([A.css(A.text(e), e.u)], {type: 'text/css;charset=utf-8'})); }
     else u = make(new Blob([e.b == null ? '' : A.blobs[e.b]], {type: e.t || ''}));
     A.urls.set(e, u); A.back.set(u, e.u);
     return u;
@@ -189,7 +189,7 @@ function GA_archive(index, blobs) {
     busy.add(e);
     const code = A.text(e).replace(/\b(from|import)\s*("https?:[^"\n]*")/g, (all, w, s) => { const x = A.find('GET', JSON.parse(s)); return x && !busy.has(x) ? w + JSON.stringify(A.module(x, busy)) : all; });
     busy.delete(e);
-    const u = make(new Blob([code], {type: 'text/javascript'})); A.modules.set(e, u); return u;
+    const u = make(new Blob([code], {type: 'text/javascript;charset=utf-8'})); A.modules.set(e, u); return u;
   };
   return A;
 }
@@ -405,7 +405,7 @@ const done=()=>{removeEventListener('message',h,true);const l=q;q=null;for(const
     class Worker extends N.Worker {
       constructor(u, o = {}) {
         const full = abs(u);
-        super(boot ||= N.make(new Blob([start], {type: 'text/javascript'})), {name: o.name || ''});
+        super(boot ||= N.make(new Blob([start], {type: 'text/javascript;charset=utf-8'})), {name: o.name || ''});
         const d = luggage(/^blob:|^data:/.test(full) ? url.href : full); d.main = full; d.module = o.type == 'module'; d.shared = !!o.__ga_shared;
         super.postMessage({__ga: d});
       }
@@ -460,6 +460,13 @@ const done=()=>{removeEventListener('message',h,true);const l=q;q=null;for(const
   // ==== the rest is for windows
   acc(G, 'origin', () => url.origin, nothing);
   const D = Document.prototype;
+  // The archive's own page is in windows-1252, which neither scripts nor the addresses of links may notice.
+  for (const k of ['characterSet', 'charset', 'inputEncoding']) { const o = Object.getOwnPropertyDescriptor(D, k); if (o) Object.defineProperty(D, k, {...o, get() { const v = o.get.call(this); return v == 'windows-1252' ? 'UTF-8' : v; }}); }
+  for (const P of [HTMLAnchorElement.prototype, HTMLAreaElement.prototype]) for (const k of ['href', 'search', 'toString']) {
+    const o = Object.getOwnPropertyDescriptor(P, k), old = o && (o.get || o.value); if (!old) continue;
+    const now = function () { const a = Element.prototype.getAttribute.call(this, 'href'); if (a && /\?.*[^\0-\x7f]/.test(a)) try { const u = new URL(a, this.baseURI); return k == 'search' ? u.search : u.href; } catch {} return old.call(this); };
+    Object.defineProperty(P, k, o.get ? {...o, get: now} : {...o, value: now});
+  }
   acc(D, 'URL', function () { return this === document ? url.href : 'about:blank'; }); acc(D, 'documentURI', () => url.href);
   acc(D, 'domain', () => url.hostname, nothing); acc(D, 'referrer', () => { try { return isMain ? A.referrer || '' : G.parent.__ga_me ? G.parent.__ga_me.origin + '/' : ''; } catch { return ''; } });
   acc(D, 'cookie', () => [...A.jar].map(([k, v]) => k ? k + '=' + v : v).join('; '), v => { const [first, ...rest] = String(v).split(';'), i = first.indexOf('='), k = i < 0 ? '' : first.slice(0, i).trim(), w = first.slice(i + 1).trim(); let gone = false; for (const r of rest) { const [n, x = ''] = r.trim().split('='); if (/^max-age$/i.test(n)) gone = +x <= 0; else if (/^expires$/i.test(n)) gone = Date.parse(x) < Date.now(); } gone ? A.jar.delete(k) : A.jar.set(k, w); });
@@ -596,18 +603,31 @@ const done=()=>{removeEventListener('message',h,true);const l=q;q=null;for(const
 async function GA_run(A, d) {
   const own = A.given.get(d.main), e = own ? null : A.find('GET', d.main);
   if (d.module) { await import(own ? URL.__ga_make(own) : e ? A.module(e) : d.main); return; }
-  if (own) importScripts(URL.__ga_make(new Blob([A.code(await own.text(), d.me.url)], {type: 'text/javascript'})));
+  if (own) importScripts(URL.__ga_make(new Blob([A.code(await own.text(), d.me.url)], {type: 'text/javascript;charset=utf-8'})));
   else importScripts(d.main);
 }
 
 async function GA_boot() {
   const $ = id => document.getElementById(id), show = $('ga-say'), bar = document.querySelector('#ga-bar i');
   try {
+    // Files are in the page as they are, one character for each byte, which takes a page in windows-1252. Some servers
+    // say that every page is in UTF-8. Then the page has asked for itself again, to take the bytes from there.
+    const again = globalThis.__ga_again && new Uint8Array(await __ga_again), places = {};
+    if (again) for (let i = 0, k; (i = again.indexOf(60, i)) >= 0; i++) if (again[i + 1] == 115 && (k = /^<script type="text\/plain" id="ga-(\w+)"[^>]*>/.exec(String.fromCharCode(...again.subarray(i, i + 80))))) places[k[1]] = i + k[0].length;
+    const chars = new Uint8Array(8483); for (let i = 0; i < 256; i++) chars[new TextDecoder('windows-1252').decode(Uint8Array.of(i)).charCodeAt()] = i;
+    const read = id => {
+      const el = $('ga-' + id);
+      if (!el.hasAttribute('data-raw')) { const t = el.textContent; el.remove(); return Uint8Array.fromBase64 ? Uint8Array.fromBase64(t) : Uint8Array.from(atob(t), c => c.charCodeAt()); }
+      let n = 0;
+      if (again) { const from = places[id], to = again.indexOf(60, from), out = new Uint8Array(to - from); for (let i = from; i < to; i++) { let c = again[i]; if (c == 27) c = again[++i] - 64; out[n++] = c; } el.remove(); return out.subarray(0, n); }
+      const t = el.textContent, out = new Uint8Array(t.length); el.remove();
+      for (let i = 0; i < t.length; i++) { let c = chars[t.charCodeAt(i)]; if (c == 27) c = chars[t.charCodeAt(++i)] - 64; out[n++] = c; }
+      return out.subarray(0, n);
+    };
     const index = JSON.parse($('ga-index').textContent), n = index.sizes.length, blobs = Array(n);
     let done = 0, next = 0;
     const unpack = async i => {
-      const el = $('ga-' + i), text = el.textContent, size = index.sizes[i]; el.remove();
-      let b = Uint8Array.fromBase64 ? Uint8Array.fromBase64(text) : new Uint8Array(await (await fetch('data:;base64,' + text)).arrayBuffer());
+      const size = index.sizes[i]; let b = read(i);
       if (size > 0) {
         const out = new Uint8Array(size), r = new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader(); let at = 0;
         for (;;) { const x = await r.read(); if (x.done) break; out.set(x.value, at); at += x.value.length; } b = out;

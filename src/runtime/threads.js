@@ -205,7 +205,7 @@ function GA_threads(A, G) {
           // A module can hide the window from itself.
           const own = 'const window=undefined,document=undefined;', e = A.find('GET', full), t = read(full); if (t == null) throw Error('missing ' + full);
           const code = own + patchCode(t).replace(/\b(from|import)\s*("https?:[^"\n]*")/g, (all, k, s) => { const x = A.find('GET', JSON.parse(s)); return x ? k + JSON.stringify(x === e ? full : A.module(x)) : all; });
-          await w.eval('u=>import(u)')(A.make(new Blob([code], {type: 'text/javascript'})));
+          await w.eval('u=>import(u)')(A.make(new Blob([code], {type: 'text/javascript;charset=utf-8'})));
         };
         me.waiting = [];
         post(me, () => { if (me.dead) return; const fail = x => { me.waiting = []; tell('error', {message: String(x), error: x}); }, go = () => { const l = me.waiting; me.waiting = null; for (const m of l) post(me, m); };
