@@ -41,6 +41,8 @@ function GA_archive(index, blobs) {
   };
   A.blob = i => { const b = A.blobs[i]; return b instanceof Blob ? b : (A.asBlob ||= [])[i] ||= new Blob([b]); };
   A.text = e => new TextDecoder().decode(A.bytes(e));
+  // Some scripts find their own folder in the trace of an error, which shows this name instead of the blob's.
+  const mark = u => /\s/.test(u) ? '' : '\n//# sourceURL=' + u;
   const make = (URL.__ga_make || URL.createObjectURL).bind(URL);
   A.make = make;
   // A blob: address for a file. Style sheets get their own addresses mapped first.
@@ -48,7 +50,7 @@ function GA_archive(index, blobs) {
     let u = A.urls.get(e);
     if (u) return u;
     if (e.d == 3) { A.urls.set(e, 'data:text/css,'); u = make(new Blob([A.css(A.text(e), e.u)], {type: 'text/css;charset=utf-8'})); }
-    else u = make(new Blob([e.b == null ? '' : A.blobs[e.b]], {type: e.t || ''}));
+    else u = make(new Blob([e.b == null ? '' : A.blobs[e.b], /^text\/javascript/.test(e.t) ? mark(e.u) : ''], {type: e.t || ''}));
     A.urls.set(e, u); A.back.set(u, e.u);
     return u;
   };
@@ -91,7 +93,7 @@ function GA_archive(index, blobs) {
   A.allow = v => [...new Set([...may, ...(v || '').split(';').map(x => x.trim().split(/\s+/)[0]).filter(Boolean)])].map(x => x + ' *').join('; ');
   A.frameBoot = '<script>parent.__GA&&parent.__GA.frame(window)<\/script>';
   // Maps the addresses in markup. The originals stay beside them in data-ga-*.
-  const SCRIPT = A.script = /^$|^module$|javascript|ecmascript/i;
+  const SCRIPT = A.script = /^\s*(|module|(text|application)\/(x-)?(java|ecma)script|text\/(javascript1\.[0-5]|jscript|livescript))\s*$/i;
   A.html = (text, base, maps) => {
     let out = '', at = 0, m;
     const tags = /<!--[^]*?(?:-->|$)|<([a-zA-Z][^\s\/>]*)((?:\s+|\/|[^\s"'>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>][^\s>]*))?|=|"|')*)>/g;
@@ -189,7 +191,7 @@ function GA_archive(index, blobs) {
     busy.add(e);
     const code = A.text(e).replace(/\b(from|import)\s*("https?:[^"\n]*")/g, (all, w, s) => { const x = A.find('GET', JSON.parse(s)); return x && !busy.has(x) ? w + JSON.stringify(A.module(x, busy)) : all; });
     busy.delete(e);
-    const u = make(new Blob([code], {type: 'text/javascript;charset=utf-8'})); A.modules.set(e, u); return u;
+    const u = make(new Blob([code, mark(e.u)], {type: 'text/javascript;charset=utf-8'})); A.modules.set(e, u); A.back.set(u, e.u); return u;
   };
   return A;
 }
@@ -267,6 +269,10 @@ function GA_install(A, me) {
     get() { if (this == null) return L; if (this === G) return L; if (isWindow(this)) return this.location; return this.location; },
     set(v) { if (this === G) go(v); else if (isWindow(this)) { try { this.location.href = v; } catch {} } else this.location = v; }});
   if (W) Object.defineProperty(Document.prototype, '__ga_location', {get() { return this === document ? L : this.defaultView ? this.defaultView.__ga_location : null; }, set(v) { go(v); }, configurable: true});
+
+  // Firefox goes by the blob's address there.
+  const trace = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+  if (trace && trace.get) Object.defineProperty(Error.prototype, 'stack', {...trace, get() { const t = trace.get.call(this); return typeof t == 'string' && t.includes('blob:') ? t.replace(/blob:[^\s:)]*?[0-9a-f-]{36}/g, u => A.back.get(u) || u) : t; }});
 
   // ---- messages between windows
   def(G, '__ga_send', (to, data, where, transfer) => {
@@ -384,11 +390,16 @@ function GA_install(A, me) {
     wrap(G.URL, 'createObjectURL', old => function (b) { const u = old.call(N.URL, b); if (b instanceof Blob) A.given.set(u, b); return u; });
     wrap(G.URL, 'revokeObjectURL', old => function (u) { N.timeout(() => { A.given.delete(u); old.call(N.URL, u); }, 20000); });
   }
+  // What a module's name for another stands for: an address, or a name from the page's import map.
+  const resolve = (from, spec) => {
+    if (/^(\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i.test(spec)) return new N.URL(spec, /^https?:/.test(from) ? from : base()).href;
+    const m = M.imports || {}; if (m[spec]) return m[spec];
+    const k = Object.keys(m).filter(k => k.endsWith('/') && spec.startsWith(k)).sort((a, b) => b.length - a.length)[0]; return k ? m[k] + spec.slice(k.length) : null;
+  };
+  def(G, '__ga_resolve', from => spec => { const u = resolve(from, String(spec)); if (u == null) throw new TypeError(`Failed to resolve module specifier '${spec}'`); return u; });
   def(G, '__ga_import', async (from, spec, options) => {
     spec = String(spec);
-    const near = /^(\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i.test(spec);
-    let full = near ? new N.URL(spec, /^https?:/.test(from) ? from : base()).href : null;
-    if (!near) { const m = M.imports || {}; if (m[spec]) full = m[spec]; else { const k = Object.keys(m).filter(k => k.endsWith('/') && spec.startsWith(k)).sort((a, b) => b.length - a.length)[0]; full = k ? m[k] + spec.slice(k.length) : spec; } }
+    const full = resolve(from, spec) ?? spec;
     const e = /^https?:/.test(full) && A.find('GET', full);
     if (e) return import(W ? A.toURL(e) : A.module(e));
     if (/^https?:/.test(full) && !live) { debug('missing module', full); throw new TypeError('Failed to fetch dynamically imported module: ' + full); }

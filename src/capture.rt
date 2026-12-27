@@ -172,9 +172,11 @@ pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     };
     let result = w.crawl(&start);
     w.b.stop();
-    let Worker { cap, .. } = w;
+    let Worker { mut cap, .. } = w;
     result?;
     if cap.pages.is_empty() { return Err("no page could be loaded".to_string()); }
+    // The part after the # can say what to show, as a map's place does.
+    if let Some(k) = set.url.find('#') { if let Some(p) = cap.pages.first_mut() { if !p.url.contains('#') { p.url.push_str(&set.url[k..]); } } }
     Ok(cap)
 }
 

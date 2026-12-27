@@ -8,6 +8,7 @@
 //!   x.postMessage(..)   ->  x.__ga_pm(__ga_self).postMessage(..)
 //!   import("u")         ->  __ga_import("BASE", "u")
 //!   import.meta.url     ->  "BASE"
+//!   import.meta.resolve ->  __ga_resolve("BASE")
 //!   from "./x.js"       ->  from "https://site/x.js"   (an import map leads from there into the archive)
 //!
 //! With an empty base nothing is renamed, and only space goes.
@@ -294,6 +295,12 @@ impl<'a> Lexer<'a> {
                             self.swap(from, c + 3, &json::quoted(self.base));
                             self.head = false;
                             self.token(T::Text, c, c + 3);
+                            return;
+                        }
+                        if self.at(b) == b'.' && self.s[c..].starts_with(b"resolve") && !in_name(self.at(c + 7)) {
+                            self.swap(from, c + 7, &format!("__ga_resolve({})", json::quoted(self.base)));
+                            self.head = false;
+                            self.token(T::Ident, c, c + 7);
                             return;
                         }
                     }

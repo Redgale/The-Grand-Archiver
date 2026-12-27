@@ -149,7 +149,7 @@ pub fn process(h: &str, url: &str, minify: bool, scripts: bool) -> String {
         let text = &h[end..close];
         if name == "script" {
             let kind = attr(&attrs, "type").unwrap_or("").to_ascii_lowercase();
-            if kind.is_empty() || kind == "module" || kind.contains("javascript") || kind.contains("ecmascript") { out.push_str(&js::rewrite(text, &base, minify).code); }
+            if kind.trim().is_empty() || kind.trim() == "module" || is_script(kind.trim()) { out.push_str(&js::rewrite(text, &base, minify).code); }
             else { out.push_str(text); }
         } else if name == "style" && minify { out.push_str(&css(text)); }
         else { out.push_str(text); }
@@ -225,4 +225,10 @@ pub fn css_links(text: &str) -> Vec<String> {
         if !link.is_empty() && !link.starts_with("data:") && !link.starts_with('#') { out.push(link); }
     }
     out
+}
+
+/// The types that a browser runs as a script. Pages keep other things under made-up ones, such as `text/not-javascript`.
+fn is_script(kind: &str) -> bool {
+    let name = match kind.strip_prefix("text/") { Some(n) => n, None => match kind.strip_prefix("application/") { Some(n) => if n.starts_with("javascript1") || n == "jscript" || n == "livescript" { return false; } else { n }, None => return false } };
+    matches!(name, "javascript" | "ecmascript" | "x-javascript" | "x-ecmascript" | "jscript" | "livescript" | "javascript1.0" | "javascript1.1" | "javascript1.2" | "javascript1.3" | "javascript1.4" | "javascript1.5")
 }

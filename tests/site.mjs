@@ -11,6 +11,13 @@ export const files = (P1, P2) => ({
 <style>#inl { background-image: url( 'img/a.png?inline' ); }</style>
 <script>window.R = {}; window.T = []; const check = (n, f) => T.push((async () => { try { R[n] = await f(); } catch (e) { R[n] = 'ERROR ' + e; } })()); const topLevel = 'shared'; let hits = 0;
 R.early = location.pathname + '|' + document.URL.split('/').slice(3).join('/') + '|' + document.readyState;</script>
+<script id=shader type="text/something-not-javascript">
+#ifdef A
+  x();
+#else
+  y();
+#endif
+</script><script src="/js/trace.js"></script>
 <script src="/js/lib.js" integrity="${lib256}" data-x></script>
 <script type="importmap">{"imports":{"bare":"/js/bare.js","kit/":"/js/kit/"}}</script>
 </head><body>
@@ -42,6 +49,9 @@ check('binary as text', async () => new Uint8Array(await (await fetch('/bin/misl
 check('range', async () => { const r = await fetch('/bin/blob.bin', {headers: {Range: 'bytes=10-13'}}); return r.status + new Uint8Array(await r.arrayBuffer()).join(); });
 check('wasm', async () => (await WebAssembly.instantiateStreaming(fetch('/bin/add.wasm'))).instance.exports.add(2, 3));
 check('worker', () => new Promise(r => { const w = new Worker('js/worker.js?v=1', {name: 'wk'}); w.onerror = e => r('onerror ' + e.message); w.onmessage = e => r(JSON.stringify(e.data)); w.postMessage({ask: 1}); }));
+check('import.meta.resolve', async () => (await import('/js/dyn.js')).found);
+check('shader kept', () => document.getElementById('shader').textContent.trim().split(String.fromCharCode(10)).length);
+check('folder from a trace', () => window.traced);
 check('worker that claims to be a window', () => new Promise(r => { const w = new Worker(URL.createObjectURL(new Blob(['self.window = self; self.postMessage([1, location.href.length > 0]); window.postMessage(2)']))); const got = []; w.onerror = e => r('onerror ' + e.message); w.onmessage = e => { got.push(e.data); if (got.length == 2) r(JSON.stringify(got)); }; }));
 check('module worker', () => new Promise(r => { const w = new Worker(new URL('js/mworker.js', location.href), {type: 'module'}); w.onerror = e => r('onerror ' + e.message); w.onmessage = e => r(e.data); w.postMessage(4); }));
 check('blob worker', () => new Promise(r => { const w = new Worker(URL.createObjectURL(new Blob(['importScripts("' + new URL('/js/dep.js', location.href) + '"); postMessage(depValue + typeof document)']))); w.onerror = e => r('onerror ' + e.message); w.onmessage = e => r(e.data); }));
@@ -82,11 +92,11 @@ await Promise.all(T); window.DONE = true;</script>
   '/js/frame.js': ['text/javascript', `parent.postMessage('x', '*'); try { parent.frameLoaded = 1 } catch {} addEventListener('message', async e => { const t = await (await fetch('/api/frame.txt')).text(); e.source.postMessage({hello: 'from ' + location.search, got: e.data + t + (new URL(e.origin).hostname)}, e.origin); });`],
   '/api/frame.txt': ['text/plain', 'FT'],
   '/js/lib.js': ['application/javascript', lib],
-  '/js/late.js': ['text/javascript', 'window.late = "late";'], '/js/dep.js': ['text/javascript', 'var depValue = "dep";'],
+  '/js/late.js': ['text/javascript', 'window.late = "late";'], '/js/trace.js': ['text/javascript', 'window.traced = (/https?:[^ )]*trace[.]js/.exec(new Error().stack) || ["none"])[0].replace(/^https?:[/][/][^/]*/, "");'], '/js/dep.js': ['text/javascript', 'var depValue = "dep";'],
   '/js/worker.js': ['text/javascript', `importScripts('dep.js', '/js/dep2.js'); onmessage = async e => { const x = new XMLHttpRequest; x.open('GET', '../api/data.json', false); x.send(); const j = await (await fetch('/api/data.json')).json(); postMessage([depValue, dep2, e.data.ask, self.location.pathname, location.search, JSON.parse(x.responseText).n, j.n, self.name, typeof window]); };`],
   '/js/dep2.js': ['text/javascript', 'const dep2 = 2;'],
   '/js/mworker.js': ['text/javascript', `import {tool} from './kit/tool.js'; onmessage = e => postMessage(tool + e.data + new URL(import.meta.url).pathname);`],
-  '/js/dyn.js': ['text/javascript', `export default 'dyn'; export const where = import.meta.url;`],
+  '/js/dyn.js': ['text/javascript', `export default 'dyn'; export const where = import.meta.url; const f = s => { return import.meta.resolve ? new URL(import.meta.resolve(s)).pathname : 'none'; }; export const found = [f('/a/b.css'), f('./x.js')].join();`],
   '/js/a.js': ['text/javascript', `import {b} from "./b.js"; export const a = 'a'; export function cyc() { return b() + a; }`], '/js/b.js': ['text/javascript', `import {a} from './a.js'; export const b = () => 'b' + a;`],
   '/js/bare.js': ['text/javascript', `export default 'bare'; export const meta = import.meta.url`], '/js/kit/tool.js': ['text/javascript', `export const tool = 'tool';`],
   '/css/main.css': ['text/css', `@import "sub/more.css"; /* c */ @font-face { font-family: Fixture; src: url(../font.woff2) } .bg { color: rgb(1, 2, 3); width: calc(10px + 5px); background: url("../img/a.png?css") }`],
