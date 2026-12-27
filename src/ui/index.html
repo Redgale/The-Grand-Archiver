@@ -27,12 +27,13 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 .item{border-top:1px solid var(--line);padding:11px 0}.item b{display:block;overflow-wrap:anywhere;font-weight:600}.item span{color:var(--soft);font-size:13px}.item .row{margin-top:7px;gap:7px}.item button{padding:4px 10px;font-size:13px}
 #empty{color:var(--soft)}.warn{border:1px solid var(--bad);border-radius:9px;padding:12px 14px;margin-bottom:18px}
 #one{grid-column:1/-1}
-#choose{max-width:1120px;margin:0 auto;padding:28px;display:flex;flex-direction:column;height:100vh;gap:14px}#choose h1{margin:0}#choose p{margin:0;color:var(--soft)}
-#sorts{display:flex;flex-direction:column;gap:8px}#sorts>div{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:baseline}#sorts b{min-width:150px;font-weight:600}#choose input[type=checkbox]{accent-color:var(--hot);margin:0;flex:none}#sorts input{margin-right:5px!important}#sorts small,.f small{color:var(--soft)}
-#rows{flex:1;min-height:160px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
-#rows h2{position:sticky;top:0;z-index:1;margin:0;padding:9px 14px;background:var(--card);border-bottom:1px solid var(--line)}
+#choose,#parts{max-width:1120px;margin:0 auto;padding:28px;display:flex;flex-direction:column;height:100vh;gap:14px}#choose h1,#parts h1{margin:0}#choose p,#parts p{margin:0;color:var(--soft)}
+#sorts{display:flex;flex-direction:column;gap:8px}#sorts>div{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:baseline}#sorts b{min-width:150px;font-weight:600}#choose input[type=checkbox],#parts input[type=checkbox]{accent-color:var(--hot);margin:0;flex:none}#sorts input{margin-right:5px!important}#sorts small,.f small{color:var(--soft)}
+#rows,#partsrows{flex:1;min-height:160px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
+#rows h2,#partsrows h2{position:sticky;top:0;z-index:1;margin:0;padding:9px 14px;background:var(--card);border-bottom:1px solid var(--line)}
 .f{display:flex;gap:12px;align-items:center;padding:5px 14px;min-height:42px;border-bottom:1px solid var(--line);cursor:pointer;content-visibility:auto;contain-intrinsic-size:auto 42px}.f:hover{background:var(--bg)}
 .f i{flex:none;width:32px;height:32px;border-radius:4px;background:center/contain no-repeat}.f i.pic{background-color:#8883}.f span{flex:1;min-width:0}.f span b,.f span small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}.f em{font-style:normal;color:var(--soft);font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}.f em:last-child{width:72px;text-align:right}
+#partsrows h2 label{display:flex;gap:12px;align-items:center;cursor:pointer}#partsrows h2 span{flex:1;overflow-wrap:anywhere}#partsrows h2 em{font-style:normal;font-weight:400;color:var(--soft);font-size:13px}#partsrows .f{padding-left:40px}#partsrows .f em:last-child{width:auto}#partssum{color:var(--soft)}
 </style></head><body><main>
 <section><h1>The Grand Archiver</h1>
 <div id="nobrowser" class="warn" hidden><p style="margin:0 0 10px">Archiving needs Chrome, Chromium, Edge or Brave, and none was found on this computer.</p><button id="fetch" type="button">Download Chromium (about 180 MB)</button></div>
@@ -43,7 +44,8 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 <label><input type="radio" name="scope" value="host"><b>This host</b><span>Every page it links</span></label>
 <label><input type="radio" name="scope" value="site"><b>Whole site</b><span>With subdomains</span></label>
 <label id="one"><input type="radio" name="scope" value="game"><b>Only the game</b><span>The game's frame filling the window. The page around it goes: its layout, text, pictures, videos and styles.</span></label></div>
-<div class="grid"><label class="check"><input type="checkbox" id="pick"><span>Let me choose the files<small>Before saving, shows everything that was found, with a tick for each. What you leave out under More options starts unticked.</small></span></label>
+<div class="grid"><label class="check" id="scanbox"><input type="checkbox" id="scan" checked><span>Let me choose the parts<small>First looks for the site's subdomains and folders, then lets you leave out those you don't want, such as a wiki or a blog. For more than one page.</small></span></label>
+<label class="check"><input type="checkbox" id="pick"><span>Let me choose the files<small>Before saving, shows everything that was found, with a tick for each. What you leave out under More options starts unticked.</small></span></label>
 <label class="check"><input type="checkbox" id="deep"><span>Look for everything<small>Also finds what the site didn't load yet, such as later levels: counts numbered files on, reads lists and compiled programs, and has game engines load all they know. Takes longer and asks the server for more.</small></span></label></div></fieldset>
 <fieldset><legend>What you get</legend><div class="pick three">
 <label><input type="radio" name="form" value="" checked><b>One HTML file</b><span>Everything in it. Opens with a double-click.</span></label>
@@ -72,7 +74,9 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 <aside><div class="row" style="justify-content:space-between;margin:4px 0 12px"><h2 style="margin:0">Saved archives</h2><button id="reveal" style="padding:4px 10px;font-size:13px">Open folder</button></div><div id="list"></div><p id="empty" hidden>Nothing yet. Finished archives show up here.</p></aside>
 </main>
 <section id="choose" hidden><h1>Choose what to keep</h1><p id="about"></p><div id="sorts"></div><input type="text" id="filter" placeholder="Search by name or address" aria-label="Search" spellcheck="false"><div id="rows"></div>
-<div class="row"><button class="main" id="keep">Make the archive</button><button id="drop">Cancel</button><button id="all">Tick what is shown</button><button id="no">Untick what is shown</button><span id="sum" role="status"></span></div></section><script>
+<div class="row"><button class="main" id="keep">Make the archive</button><button id="drop">Cancel</button><button id="all">Tick what is shown</button><button id="no">Untick what is shown</button><span id="sum" role="status"></span></div></section>
+<section id="parts" hidden><h1>Choose the parts to archive</h1><p id="partsabout"></p><input type="text" id="partsfilter" placeholder="Search by name or address" aria-label="Search" spellcheck="false"><div id="partsrows"></div>
+<div class="row"><button class="main" id="partskeep">Archive these</button><button id="partsdrop">Cancel</button><button id="partsall">Tick what is shown</button><button id="partsno">Untick what is shown</button><label class="row">Most pages <input type="number" id="partslimit" min="1" max="100000" style="width:110px"></label><span id="partssum" role="status"></span></div></section><script>
 'use strict';
 const $ = i => document.getElementById(i), token = new URLSearchParams(location.search).get('t'); history.replaceState(null, '', '/'); if (token) sessionStorage.t = token;
 const api = async (path, body) => { const r = await fetch('/api/' + path, {method: 'POST', headers: {'x-token': sessionStorage.t || ''}, body: JSON.stringify(body || {})}); const j = await r.json(); if (j.error) throw Error(j.error); return j; };
@@ -96,7 +100,7 @@ const setup = async () => {
   if (first && s.options) {
     first = false; const o = s.options;
     for (const k of ['pages', 'wait', 'threads', 'compress', 'exclude']) if (o[k] != null) $(k).value = o[k];
-    for (const k of ['snapshot', 'links', 'live', 'minify', 'profile', 'pick', 'deep', 'bare']) if (o[k] != null) $(k).checked = o[k];
+    for (const k of ['snapshot', 'links', 'live', 'minify', 'profile', 'pick', 'scan', 'deep', 'bare']) if (o[k] != null) $(k).checked = o[k];
     if (o.browser && s.browsers.includes(o.browser)) $('browser').value = o.browser;
     for (const c of document.getElementsByName('skip')) c.checked = (o.skip || []).includes(c.value);
     for (const c of document.getElementsByName('scope')) c.checked = c.value == (o.scope || 'page');
@@ -133,30 +137,58 @@ const choose = async () => {
 $('filter').oninput = () => { const w = $('filter').value.toLowerCase().split(/\s+/).filter(Boolean); for (const x of items) x.row.hidden = !w.every(y => (x.name + ' ' + x.url + ' ' + (kinds[x.kind] || '')).toLowerCase().includes(y)); for (const h of $('rows').querySelectorAll('h2')) h.hidden = !items.some(x => x.group == h.dataset.group && !x.row.hidden); };
 for (const [b, v] of [['all', true], ['no', false]]) $(b).onclick = () => { for (const x of items) if (!x.row.hidden && !x.fixed) x.box.checked = v; sums(); };
 $('keep').onclick = () => api('choose', {keep: items.filter(x => x.box.checked).map(x => x.n)}).catch(fail); $('drop').onclick = () => api('cancel').catch(fail);
-const words = {choosing: 'Choose what to keep',running: 'Recording the site', recording: 'Your turn: use the site in the other window', packing: 'Packing it into one file', done: 'Done', failed: "That didn't work", cancelled: 'Cancelled', downloading: 'Downloading Chromium'};
+// The parts of a site. The first line of a host stands for all of it that no other line has.
+let parts = [];
+const count = n => `${n.toLocaleString()} page${n == 1 ? '' : 's'}`;
+const partsums = () => {
+  for (const h of $('partsrows').querySelectorAll('h2 input')) { const l = parts.filter(x => x.host == h.value), on = l.filter(x => x.box.checked).length; h.checked = on > 0 && on == l.length; h.indeterminate = on > 0 && on < l.length; }
+  const n = parts.reduce((n, x) => n + (x.box.checked ? x.count : 0), 0), most = +$('partslimit').value || 1; $('partssum').textContent = `${count(n)} ticked` + (n > most ? `; only ${most.toLocaleString()} will be archived` : '');
+};
+const chooseparts = async () => {
+  const j = await api('files'), rows = $('partsrows'), hosts = new Map; parts = j.items; rows.textContent = ''; $('partsfilter').value = ''; $('partslimit').value = j.limit;
+  parts.forEach((x, n) => { x.n = n; if (!hosts.has(x.host)) hosts.set(x.host, []); hosts.get(x.host).push(x); });
+  const real = [...hosts.keys()].filter(Boolean).length; $('partsabout').textContent = `Found ${count(parts.reduce((n, x) => n + x.count, 0))} on ${real} host${real == 1 ? '' : 's'}. Untick what you don’t want. The address you gave is always archived, and so are the pictures and other files that a page uses, wherever they are.`;
+  let from = null; const el = (t, c) => { const e = document.createElement(t); if (c != null) e.textContent = c; return e; };
+  for (const [host, l] of hosts) {
+    const h = el('h2'), a = el('label'), all = el('input'); all.type = 'checkbox'; all.value = host; all.onchange = () => { for (const x of l) if (!x.row.hidden || l.every(y => y.row.hidden)) x.box.checked = all.checked; partsums(); };
+    a.append(all, el('span', host || 'Subdomains found later'), el('em', host ? count(l.reduce((n, x) => n + x.count, 0)) : '')); h.append(a); h.dataset.host = host; rows.append(h);
+    for (const x of l) {
+      const r = x.row = el('label'), c = x.box = el('input'), t = el('span'); r.className = 'f'; c.type = 'checkbox'; c.checked = x.on; const path = x.path.replace(/(.)\/$/, '$1');
+      x.name = !host ? 'Any that the scan missed' : x.rest ? path == '/' ? l.length > 1 ? 'Front page and everything not listed below' : 'All of it' : path + ' and what is not listed below it' : path; t.append(el('b', x.name)); if (x.some.length && !(x.count == 1 && !x.rest)) t.append(el('small', 'Such as ' + x.some.map(s => { try { return decodeURIComponent(s); } catch { return s; } }).join(', ')));
+      c.onclick = e => { if (e.shiftKey && from) { const v = parts.filter(y => !y.row.hidden), p = v.indexOf(from), q = v.indexOf(x); if (p >= 0 && q >= 0) for (const y of v.slice(Math.min(p, q), Math.max(p, q) + 1)) y.box.checked = c.checked; } from = x; partsums(); };
+      r.append(c, t, el('em', host ? count(x.count) : '')); rows.append(r);
+    }
+  }
+  partsums(); document.querySelector('main').hidden = true; $('parts').hidden = false; $('partsfilter').focus();
+};
+$('partsfilter').oninput = () => { const w = $('partsfilter').value.toLowerCase().split(/\s+/).filter(Boolean); for (const x of parts) x.row.hidden = !w.every(y => (x.host + x.path + ' ' + x.name + ' ' + x.some.join(' ')).toLowerCase().includes(y)); for (const h of $('partsrows').querySelectorAll('h2')) h.hidden = !parts.some(x => x.host == h.dataset.host && !x.row.hidden); };
+$('partslimit').oninput = partsums; for (const [b, v] of [['partsall', true], ['partsno', false]]) $(b).onclick = () => { for (const x of parts) if (!x.row.hidden) x.box.checked = v; partsums(); };
+$('partskeep').onclick = () => api('choose', {keep: parts.filter(x => x.box.checked).map(x => x.n), limit: +$('partslimit').value || 1}).catch(fail); $('partsdrop').onclick = () => api('cancel').catch(fail);
+const words = {scanning: 'Looking for the parts of the site', parts: 'Choose the parts to archive', choosing: 'Choose what to keep',running: 'Recording the site', recording: 'Your turn: use the site in the other window', packing: 'Packing it into one file', done: 'Done', failed: "That didn't work", cancelled: 'Cancelled', downloading: 'Downloading Chromium'};
 const poll = async () => {
   try {
     const j = await api('state', {since: shown});
-    const busy = ['running', 'recording', 'choosing', 'packing', 'downloading'].includes(j.state);
+    const busy = ['scanning', 'parts', 'running', 'recording', 'choosing', 'packing', 'downloading'].includes(j.state);
+    if (j.state == 'parts' && last != 'parts') await chooseparts(); if (j.state != 'parts' && !$('parts').hidden) { $('parts').hidden = true; $('partsrows').textContent = ''; parts = []; document.querySelector('main').hidden = false; }
     if (j.state == 'choosing' && last != 'choosing') await choose(); if (j.state != 'choosing' && !$('choose').hidden) { $('choose').hidden = true; $('rows').textContent = ''; items = []; document.querySelector('main').hidden = false; }
     if (j.state != 'idle') {
       $('job').hidden = false; $('status').textContent = words[j.state] || j.state; $('status').className = j.state == 'done' ? 'good' : j.state == 'failed' ? 'bad' : '';
-      $('stats').textContent = j.state == 'downloading' ? '' : `${j.pages} page${j.pages == 1 ? '' : 's'}${j.queued ? ` (${j.queued} waiting)` : ''}, ${j.files} files, ${size(j.bytes)}` + (j.state == 'done' ? `. Archive: ${size(j.size)}` + (j.missed ? `. ${j.missed} files couldn't be fetched` : '') : '');
+      $('stats').textContent = j.state == 'downloading' ? '' : j.state == 'scanning' ? `${count(j.pages)} found` : `${j.pages} page${j.pages == 1 ? '' : 's'}${j.queued ? ` (${j.queued} waiting)` : ''}, ${j.files} files, ${size(j.bytes)}` + (j.state == 'done' ? `. Archive: ${size(j.size)}` + (j.missed ? `. ${j.missed} files couldn't be fetched` : '') : '');
       const box = $('log'), end = box.scrollTop + box.clientHeight > box.scrollHeight - 20; if (j.log.length) box.append(j.log.join('\n') + '\n'); shown = j.next; if (end) box.scrollTop = box.scrollHeight;
     }
-    $('go').disabled = busy || !$('browser').options.length; $('go').textContent = busy ? 'Working' : 'Archive'; $('cancel').hidden = !busy || j.state == 'packing' || j.state == 'downloading'; $('finish').hidden = j.state != 'recording';
+    $('go').disabled = busy || !$('browser').options.length; $('go').textContent = busy ? 'Working' : 'Archive'; $('cancel').hidden = !busy || j.state == 'packing' || j.state == 'downloading'; $('finish').hidden = j.state != 'recording' && j.state != 'scanning'; $('finish').textContent = j.state == 'scanning' ? 'Enough, show them' : 'Finish';
     if (j.state != last) { if (last && !busy) { list(); setup(); } last = j.state; }
   } catch (e) { if (e instanceof TypeError) { $('job').hidden = false; $('status').textContent = 'The app has stopped. Start it again to go on.'; $('status').className = 'bad'; } }
   setTimeout(poll, 500);
 };
 $('form').onsubmit = async e => {
   e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
-  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), form: f.get('form'), pick: $('pick').checked, deep: $('deep').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), form: f.get('form'), pick: $('pick').checked, scan: $('scan').checked, deep: $('deep').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
   catch (x) { fail(x); $('go').disabled = false; }
 };
 $('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };
 $('folder').onchange = () => api('folder', {folder: $('folder').value}).then(list).catch(fail);
-const scoped = () => { const on = new FormData($('form')).get('scope') == 'game'; $('bare').disabled = !on; $('barebox').style.opacity = on ? '' : .5; $('compress').disabled = !!new FormData($('form')).get('form'); }; for (const c of document.querySelectorAll('[name=scope],[name=form]')) c.addEventListener('change', scoped);
+const scoped = () => { const d = new FormData($('form')), many = ['path', 'host', 'site'].includes(d.get('scope')) && !d.get('manual'); $('scan').disabled = !many; $('scanbox').style.opacity = many ? '' : .5; const on = new FormData($('form')).get('scope') == 'game'; $('bare').disabled = !on; $('barebox').style.opacity = on ? '' : .5; $('compress').disabled = !!new FormData($('form')).get('form'); }; for (const c of document.querySelectorAll('[name=scope],[name=form],[name=manual]')) c.addEventListener('change', scoped);
 const grow = () => { const u = $('url'); u.style.height = 'auto'; u.style.height = Math.min(u.scrollHeight + 2, 240) + 'px'; }; $('url').oninput = grow; $('url').onkeydown = e => { if (e.key == 'Enter' && !e.shiftKey) { e.preventDefault(); $('form').requestSubmit(); } };
 setup().then(scoped).then(list).then(poll).catch(fail);
 </script></body></html>

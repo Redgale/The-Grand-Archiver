@@ -5,6 +5,7 @@ use crate::deep;
 use crate::codec;
 use crate::html;
 use crate::json::{self, J};
+use crate::scan::{self, Part};
 use crate::scrape;
 use crate::skip;
 use crate::urls::{self, Scope};
@@ -33,6 +34,7 @@ pub struct Settings {
     pub pick: bool,         // let the user choose from the list of files before packing
     pub keep: Vec<String>,  // files with any of these in their address stay, whatever their kind
     pub drop: Vec<String>,  // and these go
+    pub scan: bool,         // first find out what the site is made of, and let the user choose the parts
     pub exclude: Vec<String>, // links with any of these in them aren't followed
     pub keep_profile: bool, // use one browser profile each time, so that sign-ins last
     pub compress: u8,       // 0: deflate, 1: Vellum's fast level, 2: its best
@@ -46,13 +48,13 @@ pub struct Settings {
 impl Settings {
     pub fn new(url: &str) -> Settings {
         Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, deep: false, snapshot: false, minify: true,
-            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), form: 0, spill: String::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), form: 0, spill: String::new(), base64: false, compress: 0, exclude: Vec::new(), scan: false, keep_profile: false, browser: String::new(), out: String::new() }
     }
 }
 
 #[derive(Clone, Debug, Drop)]
 pub struct Progress {
-    pub state: String, // idle, running, recording, packing, done, failed, cancelled
+    pub state: String, // idle, scanning, parts, running, recording, packing, done, failed, cancelled
     pub log: Vec<String>,
     pub pages: usize,
     pub queued: usize,
@@ -66,10 +68,11 @@ pub struct Progress {
     pub list: J,            // what can be chosen from, while the state is choosing
     pub small: Vec<String>, // pictures for that list
     pub chosen: Option<Vec<usize>>,
+    pub limit: usize,       // the most pages, as chosen together with the parts
 }
 
 impl Progress {
-    pub fn new() -> Progress { Progress { state: "idle".to_string(), log: Vec::new(), pages: 0, queued: 0, files: 0, bytes: 0, finish: false, cancel: false, out: String::new(), size: 0, missed: 0, list: J::Null, small: Vec::new(), chosen: None } }
+    pub fn new() -> Progress { Progress { state: "idle".to_string(), log: Vec::new(), pages: 0, queued: 0, files: 0, bytes: 0, finish: false, cancel: false, out: String::new(), size: 0, missed: 0, list: J::Null, small: Vec::new(), chosen: None, limit: 0 } }
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -189,6 +192,7 @@ struct Worker {
     luck: HashMap<String, (usize, usize)>, // folders, with the guesses that were right, and those that were wrong since the last one
     open: HashMap<(String, String), bool>, // folders, and whether their server has an answer for any name
     tired: usize,
+    glanced: HashMap<String, usize>, // corners of the site, and how often the scan was there
     session: String,          // the page's own session
     aside: Option<(String, String)>, // the session and the frame of an empty tab
     aside_target: String,
@@ -224,18 +228,18 @@ fn headers(j: &J) -> Vec<(String, String)> {
 
 fn none() -> J { J::Obj(Vec::new()) }
 
+/// Only finds out what a site is made of.
+pub fn look(set: &Settings, progress: &Shared) -> Result<Vec<Part>, String> {
+    let start = urls::parse(&set.url).ok_or_else(|| "that isn't an http or https address".to_string())?;
+    let mut w = worker(set, progress)?;
+    let r = w.scan(&start);
+    w.b.stop();
+    r.map(|x| x.0)
+}
+
 pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     let start = urls::parse(&set.url).ok_or_else(|| "that isn't an http or https address".to_string())?;
-    let mut b = Browser::start(&set.browser, !set.manual, set.keep_profile)?;
-    let version = match b.call("", "Browser.getVersion", none(), SHORT) { Ok(v) => v, Err(e) => { b.stop(); return Err(e); } };
-    say(progress, &format!("Using {}", version.get("product").str()));
-    let agent = version.get("userAgent").str().replace("HeadlessChrome", "Chrome");
-    let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
-    let mut w = Worker {
-        b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new(), game: J::Null, outside: HashMap::new(), off: Vec::new(), only: J::Null },
-        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), hints: Vec::new(), slow: 0, again: Vec::new(), open: HashMap::new(), luck: HashMap::new(), sure: HashSet::new(), tired: 0, session: String::new(), aside: None, aside_target: String::new(), sessions: Vec::new(),
-        frame: String::new(), loaded: false, quiet: Instant::now(), asked: HashMap::new(), above: HashMap::new(), homes: HashMap::new(), visited: Vec::new(),
-    };
+    let mut w = worker(set, progress)?;
     let result = w.crawl(&start);
     w.b.stop();
     let Worker { mut cap, .. } = w;
@@ -244,6 +248,19 @@ pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     // The part after the # can say what to show, as a map's place does.
     if let Some(k) = set.url.find('#') { if let Some(p) = cap.pages.first_mut() { if !p.url.contains('#') { p.url.push_str(&set.url[k..]); } } }
     Ok(cap)
+}
+
+fn worker(set: &Settings, progress: &Shared) -> Result<Worker, String> {
+    let mut b = Browser::start(&set.browser, !set.manual, set.keep_profile)?;
+    let version = match b.call("", "Browser.getVersion", none(), SHORT) { Ok(v) => v, Err(e) => { b.stop(); return Err(e); } };
+    say(progress, &format!("Using {}", version.get("product").str()));
+    let agent = version.get("userAgent").str().replace("HeadlessChrome", "Chrome");
+    let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
+    Ok(Worker {
+        b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new(), game: J::Null, outside: HashMap::new(), off: Vec::new(), only: J::Null },
+        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), hints: Vec::new(), slow: 0, again: Vec::new(), open: HashMap::new(), luck: HashMap::new(), sure: HashSet::new(), tired: 0, glanced: HashMap::new(), session: String::new(), aside: None, aside_target: String::new(), sessions: Vec::new(),
+        frame: String::new(), loaded: false, quiet: Instant::now(), asked: HashMap::new(), above: HashMap::new(), homes: HashMap::new(), visited: Vec::new(),
+    })
 }
 
 impl Worker {
@@ -257,9 +274,21 @@ impl Worker {
         seen.insert(start.bare());
         let mut count = 0;
         let mut scope_from = start.clone();
-        while let Some(url) = queue.pop_front() {
+        let mut parts: Vec<Part> = Vec::new();
+        // What the scan found comes last, after what the pages link to; of each part, one page comes sooner.
+        let mut later: VecDeque<String> = VecDeque::new();
+        let mut soon: Vec<String> = Vec::new();
+        if self.set.scan && self.set.scope != Scope::Page && !self.set.manual {
+            let (p, found) = self.scan(start)?;
+            parts = self.choose(p)?;
+            let mut had: HashSet<usize> = HashSet::new();
+            for u in found { if let Some(i) = scan::within(&parts, &u) { if parts[i].on { if had.insert(i) { soon.push(u); } else { later.push_back(u); } } } }
+        }
+        loop {
+            while queue.is_empty() { match later.pop_front() { Some(u) => if seen.insert(u.clone()) { queue.push_back(u); }, None => break } }
+            let url = match queue.pop_front() { Some(u) => u, None => break };
             if self.cancelled() { return Err("cancelled".to_string()); }
-            if count >= self.set.max_pages.max(1) { say(&self.progress, &format!("Stopped at {} pages; {} more were found", count, queue.len() + 1)); break; }
+            if count >= self.set.max_pages.max(1) { say(&self.progress, &format!("Stopped at {} pages; {} more were found", count, queue.len() + 1 + later.iter().filter(|u| !seen.contains(u.as_str())).count())); break; }
             count += 1;
             say(&self.progress, &format!("Opening {}", url));
             { let mut g = self.progress.lock(); g.queued = queue.len(); }
@@ -270,10 +299,11 @@ impl Worker {
                     if self.set.scope != Scope::Page && !self.set.manual {
                         for l in links {
                             if let Some(u) = urls::parse(&l) {
-                                if (urls::in_scope(self.set.scope, &scope_from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && !self.set.exclude.iter().any(|x| u.bare().contains(x.as_str())) && seen.insert(u.bare()) { queue.push_back(u.bare()); }
+                                if (urls::in_scope(self.set.scope, &scope_from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && scan::allows(&parts, &u.bare()) && !self.set.exclude.iter().any(|x| u.bare().contains(x.as_str())) && seen.insert(u.bare()) { queue.push_back(u.bare()); }
                             }
                         }
                     }
+                    for u in std::mem::take(&mut soon) { if seen.insert(u.clone()) { queue.push_back(u); } }
                 }
                 Err(e) => {
                     if count == 1 || e.contains("browser") { return Err(e); }
@@ -289,6 +319,175 @@ impl Worker {
         Ok(())
     }
 
+    /// Finds out what the site is made of, from its links and sitemaps. Only looks at a few pages of each folder, and keeps nothing.
+    /// Gives the parts, and all the pages it knows of.
+    fn scan(&mut self, start: &urls::Url) -> Result<(Vec<Part>, Vec<String>), String> {
+        self.progress.lock().state = "scanning".to_string();
+        say(&self.progress, "Looking for the site's subdomains and folders");
+        let end = Instant::now() + Duration::from_secs(40);
+        let (here, shown) = self.glance(&start.text(), Duration::from_secs(self.set.wait.clamp(5, 20)))?;
+        let from = urls::parse(&here).unwrap_or(start.clone());
+        let (s, frame) = self.empty_tab()?;
+        let agent = self.cap.agent.clone();
+        let _ = self.b.call(&s, "Network.setUserAgentOverride", json::obj(vec![("userAgent", json::s(&agent))]), SHORT);
+        let mut found: Vec<String> = Vec::new();
+        let mut had: HashSet<String> = HashSet::new();
+        let mut hosts: HashSet<String> = HashSet::new();
+        let mut looked: HashMap<String, usize> = HashMap::new(); // corners of the site, and how many pages of each were looked at
+        let mut maps: VecDeque<String> = VecDeque::new();
+        let mut pages: Vec<String> = vec![from.bare()];
+        let (mut read, mut mapped, mut refused, mut plain) = (0, 0, 0, 0);
+        let mut news: Vec<String> = shown.clone();
+        news.push(from.bare());
+        loop {
+            for l in std::mem::take(&mut news) {
+                let u = match urls::parse(&l) { Some(u) => u, None => continue };
+                if found.len() >= 100_000 || !(urls::in_scope(self.set.scope, &from, &u) || urls::in_scope(self.set.scope, start, &u)) || !urls::looks_like_page(&u) || u.path.starts_with("/cdn-cgi/") { continue; }
+                let bare = u.bare();
+                if self.set.exclude.iter().any(|x| bare.contains(x.as_str())) || !had.insert(bare.clone()) { continue; }
+                if hosts.len() < 60 && hosts.insert(u.host.clone()) {
+                    maps.push_back(format!("{}://{}/robots.txt", u.scheme, u.host));
+                    maps.push_back(format!("{}://{}/sitemap.xml", u.scheme, u.host));
+                    let top = format!("{}://{}/", u.scheme, u.host);
+                    if urls::parse(&top).map(|t| urls::in_scope(self.set.scope, &from, &t)).unwrap_or(false) && !pages.contains(&top) { pages.push(top); }
+                }
+                // Looking through a long list for the next page takes time, and no corner needs more than a few.
+                let n = looked.entry(scan::corner(&bare)).or_insert(0);
+                if *n < 12 { *n += 1; pages.push(bare.clone()); }
+                found.push(bare);
+            }
+            { let mut g = self.progress.lock(); g.pages = found.len(); g.queued = 0; }
+            if self.finished() || Instant::now() > end || refused > 2 { break; }
+            let mut group: Vec<(String, bool)> = Vec::new();
+            while group.len() < 4 && mapped < 60 { match maps.pop_front() { Some(m) => { mapped += 1; group.push((m, true)); } None => break } }
+            let mut corners: HashMap<String, usize> = HashMap::new();
+            while group.len() < 8 && read < 120 && !pages.is_empty() {
+                // The corner of the site that was looked at the least comes first.
+                let mut best = 0; let mut least = usize::MAX;
+                for (i, p) in pages.iter().enumerate() { let c = scan::corner(p); let n = self.glanced.get(&c).copied().unwrap_or(0) + corners.get(&c).copied().unwrap_or(0) * 2; if n < least { least = n; best = i; if n == 0 { break; } } }
+                if least >= 4 { break; }
+                let p = pages.remove(best);
+                *corners.entry(scan::corner(&p)).or_insert(0) += 1;
+                *self.glanced.entry(scan::corner(&p)).or_insert(0) += 1;
+                read += 1;
+                group.push((p, false));
+            }
+            if group.is_empty() { break; }
+            let list: Vec<String> = group.iter().map(|g| g.0.clone()).collect();
+            for (i, status, body) in self.read(&s, &frame, &list)? {
+                if status == 429 || status == 503 { refused += 1; }
+                if status >= 400 { continue; }
+                let t = scan::text(&body);
+                if !group[i].1 { let mut l = scan::links(&t, &list[i]); if list[i] == from.bare() { plain = l.len(); } news.append(&mut l); }
+                else if list[i].ends_with("/robots.txt") { for m in scan::named(&t) { if !maps.contains(&m) { maps.push_front(m); } } }
+                else { let (mut l, more) = scan::sitemap(&t); if more { for m in l { if !maps.contains(&m) { maps.push_back(m); } } } else { news.append(&mut l); } }
+            }
+        }
+        // Where scripts make the links, the pages have to be shown to find any.
+        if plain * 3 < shown.len() && !self.finished() && refused < 3 {
+            let mut done: HashSet<String> = HashSet::new();
+            done.insert(scan::corner(&from.bare()));
+            let mut k = 0;
+            while k < found.len() && done.len() < 10 && Instant::now() < end && !self.finished() {
+                let u = found[k].clone(); k += 1;
+                if !done.insert(scan::corner(&u)) { continue; }
+                if let Ok((_, l)) = self.glance(&u, Duration::from_secs(8)) {
+                    for l in l { if let Some(u) = urls::parse(&l) { let bare = u.bare(); if (urls::in_scope(self.set.scope, &from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && !self.set.exclude.iter().any(|x| bare.contains(x.as_str())) && had.insert(bare.clone()) { found.push(bare); } } }
+                }
+                self.progress.lock().pages = found.len();
+            }
+        }
+        if self.aside.take().is_some() { let _ = self.b.call("", "Target.closeTarget", json::obj(vec![("targetId", json::s(&self.aside_target))]), SHORT); }
+        self.b.events.clear(); self.b.replies.clear();
+        if self.cancelled() { return Err("cancelled".to_string()); }
+        { let mut g = self.progress.lock(); g.finish = false; g.pages = 0; }
+        if refused > 2 { say(&self.progress, "The server asked for fewer requests, so the list may lack some parts"); }
+        let parts = scan::parts(&found, &from, if self.set.scope == Scope::Path { &from.path } else { "" }, self.set.scope == Scope::Site);
+        say(&self.progress, &format!("Found {} pages on {} host{}", found.len(), hosts.len(), if hosts.len() == 1 { "" } else { "s" }));
+        Ok((parts, found))
+    }
+
+    /// Lets the user leave parts out, and say how many pages there may be.
+    fn choose(&mut self, mut parts: Vec<Part>) -> Result<Vec<Part>, String> {
+        if parts.iter().filter(|p| p.count > 0).count() < 2 { say(&self.progress, "There is only one part, so nothing to choose from"); self.progress.lock().state = "running".to_string(); return Ok(parts); }
+        { let mut g = self.progress.lock(); g.list = scan::list(&parts); g.limit = self.set.max_pages; g.chosen = None; g.state = "parts".to_string(); }
+        let chosen = loop {
+            { let mut g = self.progress.lock(); if g.cancel { return Err("cancelled".to_string()); } if let Some(c) = g.chosen.take() { g.list = J::Null; self.set.max_pages = g.limit.max(1); break c; } }
+            self.b.pump(Duration::from_millis(100))?;
+            self.b.events.clear();
+        };
+        for (i, p) in parts.iter_mut().enumerate() { p.on = chosen.contains(&i); }
+        let off: Vec<String> = parts.iter().filter(|p| !p.on).map(|p| if p.host.is_empty() { "other subdomains".to_string() } else { format!("{}{}", p.host, p.path) }).collect();
+        if !off.is_empty() { say(&self.progress, &format!("Leaving out {}{}", off[..off.len().min(12)].join(", "), if off.len() > 12 { format!(" and {} more", off.len() - 12) } else { String::new() })); }
+        self.progress.lock().state = "running".to_string();
+        Ok(parts)
+    }
+
+    /// Shows a page in a tab of its own, only for its links. Gives its final address and them.
+    fn glance(&mut self, url: &str, most: Duration) -> Result<(String, Vec<String>), String> {
+        let target = self.b.call("", "Target.createTarget", json::obj(vec![("url", json::s("about:blank"))]), SHORT)?.get("targetId").str().to_string();
+        let r = self.glance_at(&target, url, most);
+        let _ = self.b.call("", "Target.closeTarget", json::obj(vec![("targetId", json::s(&target))]), SHORT);
+        self.b.events.clear();
+        r
+    }
+
+    fn glance_at(&mut self, target: &str, url: &str, most: Duration) -> Result<(String, Vec<String>), String> {
+        let s = self.b.call("", "Target.attachToTarget", json::obj(vec![("targetId", json::s(target)), ("flatten", J::Bool(true))]), SHORT)?.get("sessionId").str().to_string();
+        let agent = self.cap.agent.clone();
+        self.b.call(&s, "Network.setUserAgentOverride", json::obj(vec![("userAgent", json::s(&agent))]), SHORT)?;
+        self.b.call(&s, "Page.enable", none(), SHORT)?;
+        let r = self.b.call(&s, "Page.navigate", json::obj(vec![("url", json::s(url))]), Duration::from_secs(60))?;
+        let failed = r.get("errorText").str().to_string();
+        if !failed.is_empty() { return Err(format!("can't open {} ({})", url, failed)); }
+        let begin = Instant::now();
+        let mut last = usize::MAX; let mut same = 0;
+        let mut out = (url.to_string(), Vec::new());
+        while begin.elapsed() < most && !self.finished() {
+            let t = Instant::now();
+            while t.elapsed().as_millis() < 400 { self.b.pump(Duration::from_millis(100))?; }
+            // A dialog would stop the page until someone answers it.
+            while let Some(e) = self.b.events.pop_front() { if e.method == "Page.javascriptDialogOpening" { let _ = self.b.post(&s, "Page.handleJavaScriptDialog", json::obj(vec![("accept", J::Bool(true))]))?; } }
+            let j = match self.evaluate(&s, "JSON.stringify([location.href,document.readyState=='complete',[...new Set([...document.links].map(a=>a.href.split('#')[0]))].filter(u=>/^https?:/.test(u)).slice(0,20000)])", Duration::from_secs(5)) { Ok(v) => match json::parse(v.str().as_bytes()) { Ok(j) => j, Err(_) => continue }, Err(_) => continue };
+            let l = j.arr();
+            if l.len() < 3 || !l[0].str().starts_with("http") { continue; }
+            out = (l[0].str().to_string(), l[2].arr().iter().map(|u| u.str().to_string()).collect());
+            if out.1.len() == last { same += 1; } else { same = 0; last = out.1.len(); }
+            // Links that a script adds come a little after the page.
+            if l[1].bool() && same >= if out.1.is_empty() { 6 } else { 3 } { break; }
+        }
+        Ok(out)
+    }
+
+    /// Fetches some texts, and gives the place, the status and the content of each that came.
+    fn read(&mut self, s: &str, frame: &str, list: &[String]) -> Result<Vec<(usize, usize, Vec<u8>)>, String> {
+        let mut asked: Vec<(usize, usize)> = Vec::new();
+        for (i, u) in list.iter().enumerate() { asked.push((self.ask(s, frame, u)?, i)); }
+        let end = Instant::now() + Duration::from_secs(15);
+        let mut out = Vec::new();
+        while !asked.is_empty() && Instant::now() < end && !self.finished() {
+            self.b.pump(Duration::from_millis(50))?;
+            self.b.events.clear();
+            let mut k = 0;
+            while k < asked.len() {
+                let answer = match self.b.take(asked[k].0) { Some(a) => a, None => { k += 1; continue; } };
+                let (_, i) = asked.remove(k);
+                let r = match answer { Ok(j) => j.get("resource").clone(), Err(_) => continue };
+                let stream = r.get("stream").str().to_string();
+                let status = r.get("httpStatusCode").int().max(0) as usize;
+                let mut body: Vec<u8> = Vec::new();
+                while !stream.is_empty() && status < 400 && body.len() < 30_000_000 {
+                    let part = match self.b.call(s, "IO.read", json::obj(vec![("handle", json::s(&stream)), ("size", json::n(1 << 20))]), SHORT) { Ok(p) => p, Err(_) => break };
+                    if part.get("base64Encoded").bool() { body.append(&mut codec::unb64(part.get("data").str())); } else { body.extend_from_slice(part.get("data").str().as_bytes()); }
+                    if part.get("eof").bool() { break; }
+                }
+                if !stream.is_empty() { let _ = self.b.post(s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?; }
+                if status > 0 { out.push((i, status, body)); }
+            }
+        }
+        Ok(out)
+    }
+
     fn call(&mut self, method: &str, params: J) -> Result<J, String> { let s = self.session.clone(); self.b.call(&s, method, params, SHORT) }
 
     fn evaluate(&mut self, session: &str, code: &str, wait: Duration) -> Result<J, String> {
@@ -297,19 +496,21 @@ impl Worker {
         Ok(r.at("result.value").clone())
     }
 
-    fn enter(&mut self, session: &str, kind: &str) -> Result<(), String> {
+    /// Has a tab, a frame or a worker report what it loads. Gives the commands that were sent for that.
+    fn enter(&mut self, session: &str, kind: &str) -> Result<Vec<usize>, String> {
+        let mut sent = Vec::new();
         self.sessions.push((session.to_string(), kind.to_string()));
-        self.b.post(session, "Network.enable", json::obj(vec![("maxTotalBufferSize", J::Num(if self.set.spill.is_empty() { 1.0e9 } else { 4.0e8 })), ("maxResourceBufferSize", J::Num(if self.set.spill.is_empty() { 5.0e8 } else { 7.0e7 })), ("maxPostDataSize", J::Num(1.0e6))]))?;
-        self.b.post(session, "Network.setBypassServiceWorker", json::obj(vec![("bypass", J::Bool(true))]))?;
+        sent.push(self.b.post(session, "Network.enable", json::obj(vec![("maxTotalBufferSize", J::Num(if self.set.spill.is_empty() { 1.0e9 } else { 4.0e8 })), ("maxResourceBufferSize", J::Num(if self.set.spill.is_empty() { 5.0e8 } else { 7.0e7 })), ("maxPostDataSize", J::Num(1.0e6))]))?);
+        sent.push(self.b.post(session, "Network.setBypassServiceWorker", json::obj(vec![("bypass", J::Bool(true))]))?);
         let agent = self.cap.agent.clone();
-        self.b.post(session, "Network.setUserAgentOverride", json::obj(vec![("userAgent", json::s(&agent))]))?;
-        self.b.post(session, "Target.setAutoAttach", json::obj(vec![("autoAttach", J::Bool(true)), ("waitForDebuggerOnStart", J::Bool(true)), ("flatten", J::Bool(true))]))?;
+        sent.push(self.b.post(session, "Network.setUserAgentOverride", json::obj(vec![("userAgent", json::s(&agent))]))?);
+        sent.push(self.b.post(session, "Target.setAutoAttach", json::obj(vec![("autoAttach", J::Bool(true)), ("waitForDebuggerOnStart", J::Bool(true)), ("flatten", J::Bool(true))]))?);
         if kind == "page" || kind == "iframe" {
-            self.b.post(session, "Page.enable", none())?;
-            if self.set.game { self.b.post(session, "Page.addScriptToEvaluateOnNewDocument", json::obj(vec![("source", json::s(TOLD)), ("worldName", json::s("ga"))]))?; }
+            sent.push(self.b.post(session, "Page.enable", none())?);
+            if self.set.game { sent.push(self.b.post(session, "Page.addScriptToEvaluateOnNewDocument", json::obj(vec![("source", json::s(TOLD)), ("worldName", json::s("ga"))]))?); }
         }
-        self.b.post(session, "Runtime.runIfWaitingForDebugger", none())?;
-        Ok(())
+        sent.push(self.b.post(session, "Runtime.runIfWaitingForDebugger", none())?);
+        Ok(sent)
     }
 
     fn event(&mut self, e: Event) -> Result<(), String> {
@@ -319,6 +520,8 @@ impl Worker {
         match e.method.as_str() {
             "Target.attachedToTarget" => {
                 let s = p.get("sessionId").str().to_string();
+                // Tabs that were opened from here are set up already. To do it again while a page loads can lose its frames, or its end.
+                if e.session.is_empty() || self.sessions.iter().any(|x| x.0 == s) { return Ok(()); }
                 let kind = p.at("targetInfo.type").str().to_string();
                 let home = if kind == "iframe" { p.at("targetInfo.targetId").str().to_string() } else { self.homes.get(&e.session).cloned().unwrap_or("?".to_string()) };
                 self.homes.insert(s.clone(), home);
@@ -475,7 +678,10 @@ impl Worker {
 
     fn record(&mut self, url: &str) -> Result<Vec<String>, String> {
         let s = self.session.clone();
-        self.enter(&s, "page")?;
+        // Until the browser has said yes to all of it, it may miss what a page loads.
+        let mut sent = self.enter(&s, "page")?;
+        let end = Instant::now() + SHORT;
+        while !sent.is_empty() && Instant::now() < end { sent.retain(|id| self.b.take(*id).is_none()); if !sent.is_empty() { self.b.pump(Duration::from_millis(50))?; } }
         let most = Duration::from_secs(self.set.wait.max(3));
         let r = self.b.call(&s, "Page.navigate", json::obj(vec![("url", json::s(url))]), Duration::from_secs(60))?;
         self.frame = r.get("frameId").str().to_string();
@@ -525,7 +731,9 @@ impl Worker {
         }
         if self.set.snapshot { self.freeze(&s, &here)?; }
         else if self.set.deep { wanted.append(&mut self.ask_all()?); }
+        for u in &self.visited { wanted.push(urls::strip_hash(u).to_string()); }
         self.complete(wanted)?;
+        for r in self.cap.res.iter_mut() { if r.kind == "Other" && r.mime == "text/html" && self.visited.iter().any(|u| urls::strip_hash(u) == r.url) { r.kind = "Document".to_string(); } }
         // The address that the server answered for. Scripts may have changed the one that shows since.
         let mut shown: Vec<String> = std::mem::take(&mut self.visited);
         if self.set.snapshot || shown.is_empty() { shown = vec![here.clone()]; }

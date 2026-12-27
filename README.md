@@ -61,6 +61,14 @@ Together with **Only the game**, the list also has the buttons of the page. Tick
 
 From a terminal, `--keep TEXT` keeps files with that in their address, or such buttons by their name, and `--drop TEXT` leaves files out.
 
+### Choosing the parts of a site
+
+Before it archives more than one page, the app looks at what the site is made of and lists its subdomains and folders, with how many pages it found in each. Untick what you don't want, such as a wiki, a blog or other languages. You can also change the most pages there.
+
+It finds pages in sitemaps and in links, and looks at a few pages of each folder, for at most about a minute. **Enough, show them** ends that sooner. What it missed counts to the line for the rest of its host. Pictures and other files that a page uses are saved in any case, also from a host that you unticked. If **Let me choose the parts** is off, it follows every link right away, as the command does.
+
+From a terminal, `grand-archiver scan URL` prints the list. Leave parts out with `--exclude //wiki.example.com/` or `--exclude example.com/blog`.
+
 ### Leaving out kinds of files
 
 To make a file smaller, leave kinds of files out, under **More options** in the app or with `--skip images,video,audio,fonts,styles,text`. Images are replaced by blank ones of the same size and sounds by silence, so that layouts and games hold together. `text` means JSON, XML, plain text and subtitles, which many games need; the words on the page always stay. Files written into the page or a style sheet itself (`data:` addresses, inline styles) stay too. With `--live`, what was left out is loaded from the internet.
@@ -137,6 +145,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     node folder.mjs     # an HTML file with a folder, only the files; HUGE=3 adds a file of 3 GB
     node everything.mjs # --everything, with files hidden in many ways
     node source.mjs     # scripts that read their own text, and pictures in other sizes
+    node parts.mjs      # what a site is made of, and leaving parts of it out
     node names.mjs      # files whose names a script puts together
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
@@ -155,6 +164,7 @@ These need a Chromium from Playwright. `modes.mjs` also tests Firefox if Playwri
 | File | What it does |
 | --- | --- |
 | `src/capture.rt` | drives the browser and records |
+| `src/scan.rt` | sorts a site's pages into parts to choose from |
 | `src/scrape.rt` | finds files that others name |
 | `src/deep.rt`, `src/ask.js`, `src/memory.js` | look for everything |
 | `src/js.rt`, `src/html.rt` | rewrite and minify |

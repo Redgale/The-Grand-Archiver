@@ -114,13 +114,14 @@ fn handle(app: &Arc<App>, r: &Request) -> Result<J, String> {
         "/api/folder" => { set_folder(app, j.get("folder").str())?; Ok(ok) }
         "/api/start" => { start(app, &j)?; Ok(ok) }
         "/api/finish" => { app.progress.lock().finish = true; Ok(ok) }
-        "/api/files" => Ok(json::obj(vec![("items", app.progress.lock().list.clone())])),
+        "/api/files" => { let g = app.progress.lock(); Ok(json::obj(vec![("limit", json::n(g.limit)), ("items", g.list.clone())])) }
         "/api/picture" => { let g = app.progress.lock(); Ok(json::obj(vec![("data", json::s(g.small.get(j.get("n").int().max(0) as usize).map(|t| t.as_str()).unwrap_or("")))])) }
         "/api/choose" => {
             let mut g = app.progress.lock();
-            if g.state != "choosing" { return Err("There is nothing to choose from now.".to_string()); }
+            if g.state != "choosing" && g.state != "parts" { return Err("There is nothing to choose from now.".to_string()); }
             g.chosen = Some(j.get("keep").arr().iter().map(|n| n.num() as usize).collect());
-            g.state = "packing".to_string();
+            if g.state == "parts" { g.limit = j.get("limit").int().clamp(1, 100000) as usize; }
+            g.state = if g.state == "parts" { "running" } else { "packing" }.to_string();
             Ok(ok)
         }
         "/api/cancel" => { app.progress.lock().cancel = true; Ok(ok) }
@@ -178,6 +179,7 @@ fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
     set.bare = j.get("bare").bool();
     set.pick = j.get("pick").bool();
     set.manual = j.get("manual").bool();
+    set.scan = j.get("scan").bool() && !set.game && !set.manual && set.scope != Scope::Page;
     set.max_pages = j.get("pages").int().clamp(1, 100000) as usize;
     set.wait = j.get("wait").int().clamp(3, 600) as u64;
     set.snapshot = j.get("snapshot").bool();

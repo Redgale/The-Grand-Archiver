@@ -1,0 +1,179 @@
+//! What a site is made of: finds pages in links and sitemaps, and sorts them into subdomains and folders to choose from.
+
+use crate::codec;
+use crate::html;
+use crate::json::{self, J};
+use crate::urls;
+use std::collections::{HashMap, HashSet};
+
+/// A subdomain or a folder of one. The part with the path / stands for all of a host that no other part has,
+/// and the one without a host for subdomains that only turn up later.
+#[derive(Clone, Debug, Drop)]
+pub struct Part { pub host: String, pub path: String, pub count: usize, pub on: bool, pub rest: bool, pub some: Vec<String> }
+
+/// How many pages of one folder may each be a part of their own.
+const SINGLES: usize = 30;
+
+/// The addresses that a page links to.
+pub fn links(h: &str, url: &str) -> Vec<String> {
+    let base = html::base_of(h, url);
+    let b = h.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 3 < b.len() {
+        if b[i] != b'<' { i += 1; continue; }
+        // Scripts have markup in texts, where the quotes are written differently.
+        if b.len() > i + 7 && b[i + 1..i + 7].eq_ignore_ascii_case(b"script") {
+            i += 7;
+            while i + 8 < b.len() && !(b[i] == b'<' && b[i + 1] == b'/' && b[i + 2..i + 8].eq_ignore_ascii_case(b"script")) { i += 1; }
+            continue;
+        }
+        let a = b[i + 1].to_ascii_lowercase() == b'a' && b[i + 2].is_ascii_whitespace();
+        let area = b.len() > i + 5 && b[i + 1..i + 5].eq_ignore_ascii_case(b"area") && b[i + 5].is_ascii_whitespace();
+        if !a && !area { i += 1; continue; }
+        let (end, attrs) = html::tag(h, i);
+        if let Some(l) = html::attr(&attrs, "href") { if let Some(u) = urls::join(&base, l) { out.push(urls::strip_hash(&u).to_string()); } }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// The addresses in a sitemap, and whether they are those of more sitemaps.
+pub fn sitemap(text: &str) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = text[at..].find("<loc>") {
+        let from = at + i + 5;
+        let end = match text[from..].find("</loc>") { Some(n) => from + n, None => break };
+        let t = text[from..end].trim().trim_start_matches("<![CDATA[").trim_end_matches("]]>").trim();
+        out.push(html::decode(t));
+        at = end;
+    }
+    (out, text.contains("<sitemapindex"))
+}
+
+/// The sitemaps that a robots.txt names.
+pub fn named(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in text.lines() { let l = l.trim(); if l.len() > 8 && l.is_char_boundary(8) && l[..8].eq_ignore_ascii_case("sitemap:") { out.push(l[8..].trim().to_string()); } }
+    out
+}
+
+/// Text that may have been sent as a gzip file.
+pub fn text(b: &[u8]) -> String {
+    if b.len() > 20 && b[0] == 0x1f && b[1] == 0x8b {
+        let flags = b[3]; let mut i = 10usize;
+        if flags & 4 != 0 { i += 2 + b[10] as usize + b[11] as usize * 256; }
+        for f in [8u8, 16u8] { if flags & f != 0 { while i < b.len() && b[i] != 0 { i += 1; } i += 1; } }
+        if flags & 2 != 0 { i += 2; }
+        let k = b.len() - 4;
+        let size = b[k] as usize | (b[k + 1] as usize) << 8 | (b[k + 2] as usize) << 16 | (b[k + 3] as usize) << 24;
+        if i + 8 > b.len() || size > 100_000_000 { return String::new(); }
+        return match codec::inflate(&b[i..b.len() - 8], size) { Some(o) => String::from_utf8_lossy(&o).to_string(), None => String::new() };
+    }
+    String::from_utf8_lossy(b).to_string()
+}
+
+/// The folders of a path, and its last name if there is one.
+fn names(path: &str) -> Vec<String> { path.split('/').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect() }
+
+/// The host and the first folder, to look at a bit of everything. A language in front doesn't count.
+pub fn corner(url: &str) -> String {
+    let u = match urls::parse(url) { Some(u) => u, None => return String::new() };
+    let n = names(&u.path);
+    let k = if !n.is_empty() && language(&n[0]) { 2 } else { 1 };
+    format!("{}/{}", u.host, n[..k.min(n.len())].join("/"))
+}
+
+fn language(s: &str) -> bool {
+    let b = s.as_bytes();
+    let two = b.len() >= 2 && b[0].is_ascii_lowercase() && b[1].is_ascii_lowercase();
+    two && (b.len() == 2 || (b.len() == 5 && (b[2] == b'-' || b[2] == b'_') && b[3].is_ascii_alphabetic() && b[4].is_ascii_alphabetic()))
+}
+
+fn part(host: &str, path: &str, pages: &[Vec<String>], depth: usize, rest: bool) -> Part {
+    let mut some: Vec<String> = Vec::new();
+    for p in pages { if p.len() > depth && some.len() < 3 && !some.contains(&p[depth]) { some.push(p[depth].clone()); } }
+    Part { host: host.to_string(), path: path.to_string(), count: pages.len(), on: true, rest, some }
+}
+
+/// Sorts the pages of a folder into those below it. A folder that has most pages of its host is looked into in turn.
+fn split(host: &str, path: &str, home: &str, pages: Vec<Vec<String>>, depth: usize, all: usize, out: &mut Vec<Part>) {
+    let mut order: Vec<String> = Vec::new();
+    let mut below: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    let mut rest: Vec<Vec<String>> = Vec::new();
+    for p in pages {
+        if p.len() <= depth { rest.push(p); continue; }
+        let k = p[depth].clone();
+        if !below.contains_key(&k) { order.push(k.clone()); }
+        below.entry(k).or_insert(Vec::new()).push(p);
+    }
+    let alone = order.iter().filter(|k| below[k.as_str()].len() == 1).count();
+    let mut found: Vec<Part> = Vec::new();
+    // Of a site in many languages, only the one that is asked for is taken apart, or else the largest.
+    let here = |k: &str| -> bool { home.starts_with(format!("{}{}{}/", host, path, k).as_str()) };
+    let mut tongue = String::new();
+    for k in &order { if language(k) && (here(k) || (!here(&tongue) && (tongue.is_empty() || below[k.as_str()].len() > below[tongue.as_str()].len()))) { tongue = k.clone(); } }
+    for k in order {
+        let list = match below.remove(&k) { Some(l) => l, None => continue };
+        if list.len() == 1 && alone > SINGLES { rest.extend(list); continue; }
+        let to = format!("{}{}/", path, k);
+        let mut under: HashMap<String, usize> = HashMap::new();
+        for p in &list { if p.len() > depth + 1 { *under.entry(p[depth + 1].clone()).or_insert(0) += 1; } }
+        let folders = under.values().filter(|n| **n > 1).count();
+        let mine = k == tongue;
+        if depth < 3 && (folders > 1 || (folders == 1 && mine)) && (mine || list.len() * 2 > all) { split(host, &to, home, list, depth + 1, all, &mut found); }
+        else { found.push(part(host, &to, &list, depth + 1, false)); }
+    }
+    found.sort_by(|a, b| b.count.cmp(&a.count));
+    out.push(part(host, path, &rest, depth, true));
+    out.append(&mut found);
+}
+
+/// The parts of what was found. `start` is where the site begins, `folder` where the archive is to stay, and `more` whether hosts can still turn up.
+pub fn parts(found: &[String], start: &urls::Url, folder: &str, more: bool) -> Vec<Part> {
+    let root = if folder.trim_matches('/').is_empty() { "/".to_string() } else { format!("{}/", folder.trim_end_matches('/')) };
+    let mut hosts: Vec<String> = vec![start.host.clone()];
+    let home = format!("{}{}/", start.host, start.path.trim_end_matches('/'));
+    let mut pages: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for f in found {
+        let u = match urls::parse(f) { Some(u) => u, None => continue };
+        let n = names(&u.path);
+        // Of a page with many queries, one counts.
+        if !seen.insert(format!("{}/{}", u.host, n.join("/"))) { continue; }
+        if !hosts.contains(&u.host) { hosts.push(u.host.clone()); }
+        // Beside the folder is only where the site itself led.
+        let inside = format!("/{}/", n.join("/")).starts_with(root.as_str()) || n.is_empty();
+        pages.entry(u.host.clone()).or_insert(Vec::new()).push(if inside { n } else { Vec::new() });
+    }
+    let mut out = Vec::new();
+    for h in hosts {
+        let list = pages.remove(&h).unwrap_or(Vec::new());
+        let all = list.len();
+        split(&h, &root, &home, list, names(&root).len(), all, &mut out);
+    }
+    if more { out.push(Part { host: String::new(), path: "/".to_string(), count: 0, on: true, rest: true, some: Vec::new() }); }
+    out
+}
+
+/// The part that an address is in: the one with the longest path that fits.
+pub fn within(parts: &[Part], url: &str) -> Option<usize> {
+    let u = urls::parse(url)?;
+    let path = format!("/{}/", names(&u.path).join("/")).replace("//", "/");
+    let mut best: Option<usize> = None;
+    for (i, p) in parts.iter().enumerate() {
+        if p.host != u.host || !path.starts_with(p.path.as_str()) { continue; }
+        if let Some(b) = best { if parts[b].path.len() >= p.path.len() { continue; } }
+        best = Some(i);
+    }
+    if best.is_none() && !parts.iter().any(|p| p.host == u.host) { best = parts.iter().position(|p| p.host.is_empty()); }
+    best
+}
+
+/// Whether the crawler may go there.
+pub fn allows(parts: &[Part], url: &str) -> bool { match within(parts, url) { Some(i) => parts[i].on, None => true } }
+
+pub fn list(parts: &[Part]) -> J {
+    J::Arr(parts.iter().map(|p| json::obj(vec![("host", json::s(&p.host)), ("path", json::s(&p.path)), ("count", json::n(p.count)), ("on", J::Bool(p.on)), ("rest", J::Bool(p.rest)), ("some", J::Arr(p.some.iter().map(|x| json::s(x)).collect()))])).collect())
+}
