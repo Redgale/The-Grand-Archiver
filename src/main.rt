@@ -44,6 +44,8 @@ const HELP: &str = "The Grand Archiver
   --skip KINDS         leave out files, as in images,fonts: images, video, audio, fonts, styles, text
                        (text is JSON, XML, plain text and subtitles; the page's own words always stay)
   --game               only the game on the page: no layout, text, pictures or styles around it
+  --no-page-code       the same, also without the page's code if the game talks to it; the archive then gives the answers
+                       that the page gave, which most but not all games are content with
   --keep TEXT          keep files with this in their address, whatever --skip or --game say; with --game also buttons of the
                        page by their name, as in --keep fullscreen; can be given more than once
   --drop TEXT          leave out files with this in their address; can be given more than once
@@ -74,7 +76,8 @@ pub fn archive(mut set: Settings, progress: &Shared) -> Result<String, String> {
         let chosen: std::collections::HashSet<usize> = chosen.into_iter().collect();
         for (i, r) in rows.iter_mut().enumerate() { r.on = r.fixed || chosen.contains(&i); }
     }
-    choose::apply(&mut cap, &rows);
+    let note = choose::apply(&mut cap, &rows, set.bare);
+    if !note.is_empty() { say(progress, note); }
     progress.lock().state = "packing".to_string();
     let size = bundle::write(cap, &set, progress, &set.out)?;
     let mut g = progress.lock();
@@ -109,6 +112,7 @@ fn command(args: &[String]) -> Result<(), String> {
             "--compress" => { set.compress = level(&value(i)?)?; i += 1; }
             "--base64" => set.base64 = true,
             "--game" => set.game = true,
+            "--no-page-code" => { set.game = true; set.bare = true; }
             "--keep" => { set.keep.push(value(i)?); i += 1; }
             "--drop" => { set.drop.push(value(i)?); i += 1; }
             "--exclude" => { set.exclude.push(value(i)?); i += 1; }

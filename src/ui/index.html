@@ -54,7 +54,7 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 <div><label class="top" for="threads">Imaginary threads</label><select id="threads"><option value="auto">When the site needs them</option><option value="on">Always</option><option value="off">Never</option></select><small>Stand in for SharedArrayBuffer, which files can't have.</small></div>
 <div><label class="top" for="browser">Browser</label><select id="browser"></select></div>
 <div class="wide"><label class="top" for="compress">Compression</label><select id="compress"><option value="normal">Normal: opens at once</option><option value="smaller">Smaller: the first time it opens takes some 10 to 30 seconds</option><option value="smallest">Smallest: making it and opening it the first time take a minute or more</option></select></div>
-<fieldset class="wide skip"><legend>Leave out</legend><div><label><input type="checkbox" name="skip" value="images"> Images</label><label><input type="checkbox" name="skip" value="video"> Video</label><label><input type="checkbox" name="skip" value="audio"> Audio</label><label><input type="checkbox" name="skip" value="fonts"> Fonts</label><label><input type="checkbox" name="skip" value="styles"> Style sheets</label><label><input type="checkbox" name="skip" value="text"> Text and data files</label></div><small>Makes a smaller file. Images turn blank and sounds silent. Without style sheets or data files, many sites and games break.</small></fieldset>
+<fieldset class="wide skip"><legend>Leave out</legend><div><label><input type="checkbox" name="skip" value="images"> Images</label><label><input type="checkbox" name="skip" value="video"> Video</label><label><input type="checkbox" name="skip" value="audio"> Audio</label><label><input type="checkbox" name="skip" value="fonts"> Fonts</label><label><input type="checkbox" name="skip" value="styles"> Style sheets</label><label><input type="checkbox" name="skip" value="text"> Text and data files</label><label id="barebox" title="Only with “Only the game”"><input type="checkbox" id="bare"> Code unrelated to the game</label></div><small>Makes a smaller file. Images turn blank and sounds silent. Without style sheets or data files, many sites and games break. Code unrelated to the game goes together with “Only the game”: a small script then answers the game in place of the page. If a game doesn't start, untick it.</small></fieldset>
 <div class="wide"><label class="top" for="exclude">Don't follow links that contain</label><input id="exclude" type="text" spellcheck="false" placeholder="/login /tag/ ?sort="><small>Parts of addresses, with spaces between. Only matters when more than one page is archived.</small></div>
 <label class="check"><input type="checkbox" id="profile"><span>Stay signed in<small>Keeps the browser's cookies for the next archive. To archive what needs an account, choose “You” once and sign in. Such an archive shows your account to whoever opens it.</small></span></label>
 <label class="check"><input type="checkbox" id="snapshot"><span>Keep only how it looks<small>The page as it stands, without its scripts. Good for articles.</small></span></label>
@@ -91,7 +91,7 @@ const setup = async () => {
   if (first && s.options) {
     first = false; const o = s.options;
     for (const k of ['pages', 'wait', 'threads', 'compress', 'exclude']) if (o[k] != null) $(k).value = o[k];
-    for (const k of ['snapshot', 'links', 'live', 'minify', 'profile', 'pick']) if (o[k] != null) $(k).checked = o[k];
+    for (const k of ['snapshot', 'links', 'live', 'minify', 'profile', 'pick', 'bare']) if (o[k] != null) $(k).checked = o[k];
     if (o.browser && s.browsers.includes(o.browser)) $('browser').value = o.browser;
     for (const c of document.getElementsByName('skip')) c.checked = (o.skip || []).includes(c.value);
     for (const c of document.getElementsByName('scope')) c.checked = c.value == (o.scope || 'page');
@@ -145,11 +145,12 @@ const poll = async () => {
 };
 $('form').onsubmit = async e => {
   e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
-  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), pick: $('pick').checked, manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), pick: $('pick').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
   catch (x) { fail(x); $('go').disabled = false; }
 };
 $('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };
 $('folder').onchange = () => api('folder', {folder: $('folder').value}).then(list).catch(fail);
+const scoped = () => { const on = new FormData($('form')).get('scope') == 'game'; $('bare').disabled = !on; $('barebox').style.opacity = on ? '' : .5; }; for (const c of document.getElementsByName('scope')) c.addEventListener('change', scoped);
 const grow = () => { const u = $('url'); u.style.height = 'auto'; u.style.height = Math.min(u.scrollHeight + 2, 240) + 'px'; }; $('url').oninput = grow; $('url').onkeydown = e => { if (e.key == 'Enter' && !e.shiftKey) { e.preventDefault(); $('form').requestSubmit(); } };
-setup().then(list).then(poll).catch(fail);
+setup().then(scoped).then(list).then(poll).catch(fail);
 </script></body></html>

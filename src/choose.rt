@@ -45,10 +45,11 @@ pub fn plan(cap: &Capture, set: &Settings) -> Vec<Row> {
 }
 
 /// Carries the choice out. `cap.off` then tells what to leave out, and `cap.only` what the archive shows.
-pub fn apply(cap: &mut Capture, rows: &[Row]) {
+/// Gives a word on it, if something didn't go as asked.
+pub fn apply(cap: &mut Capture, rows: &[Row], alone: bool) -> &'static str {
     let mut off = vec![false; cap.res.len()];
     for r in rows { if !r.part { off[r.res] = !r.on; } }
-    if cap.game.is_null() { cap.off = off; return; }
+    if cap.game.is_null() { cap.off = off; return ""; }
     let game = cap.game.clone();
     // What is kept beside the game: buttons that were ticked, and whatever shows a picture that was ticked.
     let pictures: HashSet<String> = rows.iter().filter(|r| !r.part && r.far && r.on && r.kind == "images").map(|r| r.url.clone()).collect();
@@ -65,7 +66,7 @@ pub fn apply(cap: &mut Capture, rows: &[Row]) {
         picks.push(json::obj(vec![("ways", p.get("ways").clone()), ("w", p.get("w").clone()), ("h", p.get("h").clone()), ("solid", p.get("solid").clone()), ("hidden", p.get("hidden").clone()), ("back", p.get("back").clone())]));
     }
     let main = crate::urls::strip_hash(&cap.pages[0].url).to_string();
-    if game.get("kind").str() == "frame" && picks.is_empty() && !game.get("talks").bool() {
+    if game.get("kind").str() == "frame" && picks.is_empty() && (alone || !game.get("talks").bool()) {
         // Nothing of the page is wanted, so a bare one that holds the game's frame takes its place.
         let res = std::mem::take(&mut cap.res);
         let mut left = Vec::new();
@@ -76,7 +77,7 @@ pub fn apply(cap: &mut Capture, rows: &[Row]) {
         }
         cap.off = Vec::new();
         for (r, o) in left { cap.res.push(r); cap.off.push(o); }
-        return;
+        return if game.get("talks").bool() { "The page's code is left out; a small script gives the game the answers that the page gave" } else { "" };
     }
     // The page's own code has to run, as it is what makes the buttons work or draws the game.
     for r in rows { if !r.part && !r.dropped && off[r.res] {
@@ -92,13 +93,15 @@ pub fn apply(cap: &mut Capture, rows: &[Row]) {
     let http = game.get("kind").str() == "frame";
     cap.only = json::obj(vec![("ways", game.get("ways").clone()), ("src", json::s(if http { game.get("src").str() } else { "" })), ("frame", J::Bool(game.get("frame").bool())), ("w", game.get("w").clone()), ("h", game.get("h").clone()), ("css", json::s(&css)), ("picks", J::Arr(picks))]);
     cap.off = off;
+    if !alone { "" } else if http { "The buttons that were kept need the page's code, so it stays" } else { "The page's code draws the game, so it stays" }
 }
 
 fn bare(game: &J, url: &str, title: &str) -> Res {
     let text = |t: &str| html::encode(t).replace('<', "&lt;");
     let mut attrs = String::new();
+    let stand = game.get("stand").str();
     for (k, v) in game.get("attrs").items() { attrs.push_str(&format!(" {}=\"{}\"", k, text(v.str()))); }
-    let page = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title><style>html,body{{margin:0;height:100%;overflow:hidden;background:#101114}}iframe{{display:block;border:0;width:100%;height:100%}}</style></head><body><iframe src=\"{}\"{} allowfullscreen></iframe></body></html>", text(title), text(game.get("src").str()), attrs);
+    let page = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title><style>html,body{{margin:0;height:100%;overflow:hidden;background:#101114}}iframe{{display:block;border:0;width:100%;height:100%}}</style>{}</head><body><iframe src=\"{}\"{} allowfullscreen></iframe></body></html>", text(title), if stand.is_empty() { String::new() } else { format!("<script>{}</script>", stand.replace("</", "<\\/")) }, text(game.get("src").str()), attrs);
     Res { url: url.to_string(), method: "GET".to_string(), post: String::new(), kind: "Document".to_string(), status: 200, mime: "text/html".to_string(), headers: Vec::new(), redirect: String::new(), body: page.into_bytes() }
 }
 

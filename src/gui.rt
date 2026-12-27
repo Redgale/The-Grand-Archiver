@@ -175,6 +175,7 @@ fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
     let mut set = Settings::new(&url);
     set.scope = match j.get("scope").str() { "path" => Scope::Path, "host" => Scope::Host, "site" => Scope::Site, _ => Scope::Page };
     set.game = j.get("scope").str() == "game";
+    set.bare = j.get("bare").bool();
     set.pick = j.get("pick").bool();
     set.manual = j.get("manual").bool();
     set.max_pages = j.get("pages").int().clamp(1, 100000) as usize;

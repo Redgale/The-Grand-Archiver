@@ -26,6 +26,7 @@ pub struct Settings {
     pub keep_links: bool,   // links that lead out of the archive still work
     pub skip: Vec<String>,  // kinds of files to leave out, of skip::KINDS
     pub game: bool,         // only the page's game, without the page around it
+    pub bare: bool,         // with `game`: without the page's code, even if the game talks to it
     pub pick: bool,         // let the user choose from the list of files before packing
     pub keep: Vec<String>,  // files with any of these in their address stay, whatever their kind
     pub drop: Vec<String>,  // and these go
@@ -40,7 +41,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(url: &str) -> Settings {
         Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, snapshot: false, minify: true,
-            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, pick: false, keep: Vec::new(), drop: Vec::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
     }
 }
 
@@ -98,7 +99,7 @@ struct Flight { res: Res, session: String, started: Instant, answered: bool }
 fn noise(url: &str, kind: &str) -> bool { kind == "Ping" || kind == "Preflight" || crate::bundle::tracks(url) }
 
 /// Runs in every frame, and notices whether the page around it talks to it.
-const TOLD: &str = "globalThis.GA_TOLD=0;if(parent!==self)addEventListener('message',e=>{if(e.source===top)GA_TOLD++},true)";
+const TOLD: &str = "globalThis.GA_TOLD=[];addEventListener('message',e=>{if(self===top?e.source===self||!e.source:e.source!==top)return;if(GA_TOLD.length<600&&!e.ports.length)try{const t=JSON.stringify(e.data);if(t&&t.length<100000)GA_TOLD.push([performance.timeOrigin+performance.now(),self===top?e.origin:origin,t])}catch{}},true)";
 const GAME: &str = include_str!("game.js");
 
 const SHORT: Duration = Duration::from_secs(15);
@@ -517,12 +518,19 @@ impl Worker {
         }
         // A game may wait for an answer from the page, or reach into it if both are of one site. Then the page's code has to stay.
         let mut talks = home.is_empty() || report.get("near").bool();
-        if !talks {
+        let mut stand = String::new();
+        if !home.is_empty() {
             let mut frames: Vec<String> = vec![home.clone()];
             for (f, _) in &self.above { if *f != home && self.within(f, &home) { frames.push(f.clone()); } }
-            for f in &frames { if self.told(s, f) { talks = true; break; } }
+            let mut said: Vec<J> = Vec::new();
+            for f in &frames { said.extend_from_slice(self.told(s, f).arr()); }
+            if !said.is_empty() {
+                talks = true;
+                let heard = self.told(s, &frame);
+                stand = self.beside(&world, &format!("GA_GAME.stand({},{})", heard.text(), J::Arr(said).text()), true)?.get("value").str().to_string();
+            }
         }
-        if let J::Obj(items) = &mut report { items.push(("talks".to_string(), J::Bool(talks))); }
+        if let J::Obj(items) = &mut report { items.push(("talks".to_string(), J::Bool(talks))); items.push(("stand".to_string(), json::s(&stand))); }
         let here = self.visited.last().cloned().unwrap_or(self.set.url.clone());
         let refs: HashSet<String> = report.get("refs").arr().iter().map(|u| u.str().to_string()).collect();
         let own: HashSet<String> = report.get("assets").arr().iter().map(|u| u.str().to_string()).collect();
@@ -539,7 +547,7 @@ impl Worker {
             self.cap.outside.insert(url.clone(), page);
         }
         for p in &self.visited { self.cap.outside.insert(urls::strip_hash(p).to_string(), true); }
-        if talks && !home.is_empty() { say(&self.progress, "The page and the game talk to each other, so the page's code stays, out of sight"); }
+        if talks && !home.is_empty() && !self.set.bare { say(&self.progress, "The page and the game talk to each other, so the page's code stays, out of sight"); }
         say(&self.progress, &format!("Found the game{}", if home.is_empty() { ", which is part of the page".to_string() } else { format!(": {}", report.get("src").str().split('?').next().unwrap_or("")) }));
         self.cap.game = report;
         if !self.set.pick {
@@ -550,8 +558,8 @@ impl Worker {
         Ok(())
     }
 
-    /// Whether the page sent something to a frame. Frames that are gone by now say no.
-    fn told(&mut self, page: &str, frame: &str) -> bool {
+    /// The messages that a frame got from the page, or the page from its frames. Frames that are gone by now have none.
+    fn told(&mut self, page: &str, frame: &str) -> J {
         // The frame's own session, or that of the closest frame around it which has one.
         let mut f = frame.to_string();
         let mut session = page.to_string();
@@ -561,8 +569,8 @@ impl Worker {
             if found { break; }
             f = match self.above.get(&f) { Some(x) => x.clone(), None => break };
         }
-        let world = match self.b.call(&session, "Page.createIsolatedWorld", json::obj(vec![("frameId", json::s(frame)), ("worldName", json::s("ga"))]), SHORT) { Ok(w) => w.get("executionContextId").clone(), Err(_) => return false };
-        match self.b.call(&session, "Runtime.evaluate", json::obj(vec![("expression", json::s("String(globalThis.GA_TOLD)")), ("contextId", world), ("returnByValue", J::Bool(true))]), SHORT) { Ok(r) => r.at("result.value").str() != "0", Err(_) => false }
+        let world = match self.b.call(&session, "Page.createIsolatedWorld", json::obj(vec![("frameId", json::s(frame)), ("worldName", json::s("ga"))]), SHORT) { Ok(w) => w.get("executionContextId").clone(), Err(_) => return J::Null };
+        match self.b.call(&session, "Runtime.evaluate", json::obj(vec![("expression", json::s("JSON.stringify(globalThis.GA_TOLD||[])")), ("contextId", world), ("returnByValue", J::Bool(true))]), SHORT) { Ok(r) => json::parse(r.at("result.value").str().as_bytes()).unwrap_or(J::Null), Err(_) => J::Null }
     }
 
     fn within(&self, frame: &str, home: &str) -> bool {

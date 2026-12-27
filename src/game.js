@@ -106,4 +106,22 @@
     for (const e of rest) { if (area(e) < 36) continue; const f = [...files([e])], b = []; for (const w of ['', '::before', '::after']) { const s = getComputedStyle(e, w || null); urls(s.backgroundImage + ' ' + s.maskImage + (w ? s.content : ''), document.baseURI, b); } for (const u of [...f, ...b]) part(e.closest(CONTROL + ',a[href]') || (e.closest('picture,svg') ?? e), u); }
     return R;
   };
+  // What tells one kind of message from another.
+  const open = d => { if (typeof d == 'string' && /^\s*[{[]/.test(d)) try { return JSON.parse(d); } catch {} return d; };
+  const sign = d => { const out = [], walk = (x, n) => { if (x && typeof x == 'object' && n < 4) for (const k in x) { if (/^(type|event|action|command|method|cmd)$/i.test(k) && typeof x[k] != 'object') out.push(k + '=' + x[k]); else walk(x[k], n + 1); } }; walk(d, 0); return out.join() || (d && typeof d == 'object' ? Object.keys(d).join() : String(d)); };
+  const leaves = d => { const out = [], walk = (x, at) => { if (x && typeof x == 'object') for (const k in x) walk(x[k], [...at, k]); else if (typeof x == 'string' && x.length > 5) out.push([x, at]); }; walk(d, []); return out; };
+  // A script that answers the game as the page did. Each answer belongs to the message whose id it repeats, or else to the last one before it.
+  X.stand = (heard, said) => {
+    heard = heard.map(([t, from, text]) => { const d = open(JSON.parse(text)); return {t, from, d, sign: sign(d), leaves: leaves(d), out: []}; }).sort((a, b) => a.t - b.t); said.sort((a, b) => a[0] - b[0]);
+    const often = new Map; for (const h of heard) for (const v of new Set(h.leaves.map(x => x[0]))) often.set(v, (often.get(v) || 0) + 1);
+    for (const [t, to, text] of said) {
+      const raw = JSON.parse(text), d = open(raw), ids = leaves(d), before = heard.filter(h => h.from == to && h.t <= t); if (!before.length) before.push(...heard.filter(h => h.from == to).slice(0, 1)); if (!before.length) continue;
+      const h = before.findLast(h => h.leaves.some(x => often.get(x[0]) <= 3 && ids.some(y => y[0] == x[0]))) || before[before.length - 1], links = [];
+      for (const [v, at] of ids) { const x = h.leaves.find(x => x[0] == v); if (x && at.length) links.push([at, x[1]]); }
+      h.out.push([Math.min(60, Math.max(0, t - h.t)), d, links, typeof raw == 'string' && d !== raw ? 1 : 0]);
+    }
+    const table = {}; for (const h of heard) (table[h.sign] ||= []).push(h.out); for (const k in table) if (!table[k].some(x => x.length)) delete table[k];
+    if (!Object.keys(table).length) return '';
+    return `(()=>{const open=${open},sign=${sign},T=new Map(Object.entries(${JSON.stringify(table).replace(/</g, '\\u003c')})),seen=new Map;addEventListener('message',e=>{if(!e.source||e.source===self)return;const d=open(e.data),s=sign(d),l=T.get(s);if(!l)return;const n=seen.get(s)||0;seen.set(s,n+1);let r=l[n];if(!r){const w=l.filter(x=>x.length),z=w[w.length-1];if(w.length==l.length||z.some(o=>o[2].length))r=z}for(const [t,o,links,text] of r||[])setTimeout(()=>{const c=JSON.parse(JSON.stringify(o));for(const [to,from] of links){const v=from.reduce((x,k)=>x&&x[k],d),p=to.slice(0,-1).reduce((x,k)=>x[k],c);if(v!==undefined)p[to[to.length-1]]=v}e.source.postMessage(text?JSON.stringify(c):c,'*')},t)})})()`;
+  };
 })()

@@ -21,9 +21,10 @@ From a terminal:
 
 ### Only the game
 
-**Only the game** in the app, or `--game`, keeps the frame a game runs in and lets it fill the window. The page's layout, text, pictures, videos and styles don't show, and its files are left out. Drive Mad on Poki goes from 14.3 MB to 4.5 MB that way.
+**Only the game** in the app, or `--game`, keeps the frame a game runs in and lets it fill the window. The page's layout, text, pictures, videos and styles don't show, and its files are left out. Drive Mad on Poki goes from 14.3 MB to 4.5 MB that way, or to 3.8 MB without the page's code.
 
 - Many portals hold a conversation with their game, which won't start without it. The archiver notices, and then keeps the page's code, out of sight. Words that are written into that code or into the page's markup are then still in the file, though never shown.
+- **Code unrelated to the game**, under **Leave out** (`--no-page-code`), removes that code as well. A small script then gives the game the answers that the page gave while it was recorded. Temple Run 2, Drive Mad, Level Devil and Ragdoll Archers start that way; a game that wants to hear something new from its page may not. Buttons that you keep need the page's code, so with those it stays.
 - If the page draws the game itself, without a frame, the box around the game comes along at its own size, with the score or buttons in it.
 - If no game is found, or the page is nothing but the game, everything is kept, and the log says so. Games made of plain page elements, without a frame or a canvas, aren't recognised.
 
