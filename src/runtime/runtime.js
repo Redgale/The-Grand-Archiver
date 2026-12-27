@@ -557,16 +557,17 @@ const done=()=>{removeEventListener('message',h,true);const l=q;q=null;for(const
   for (const k of ['insertRule', 'replace', 'replaceSync']) wrap(CSSStyleSheet.prototype, k, old => function (t, ...r) { return old.call(this, A.css(String(t), base()), ...r); });
   wrap(CSSStyleDeclaration.prototype, 'setProperty', old => function (k, v, ...r) { return old.call(this, k, typeof v == 'string' && v.includes('url(') ? A.css(v, base()) : v, ...r); });
   const fixStyle = s => { const t = s.textContent; if (/url\(|@import/i.test(t)) { const n = A.css(t, base()); if (n != t) s.textContent = n; } };
+  const fixLook = t => { const s = get.call(t, 'style'); if (s && s.includes('url(')) { const n = A.css(s, base()); if (n != s) set.call(t, 'style', n); } };
   const watch = new MutationObserver(list => {
     for (const m of list) {
-      if (m.type == 'attributes') { const t = m.target, s = get.call(t, 'style'); if (s && s.includes('url(')) { const n = A.css(s, base()); if (n != s) set.call(t, 'style', n); } continue; }
+      if (m.type == 'attributes') { fixLook(m.target); continue; }
       if (m.target.localName == 'style') fixStyle(m.target);
-      for (const x of m.addedNodes) if (x.localName == 'style') fixStyle(x); else if (x.nodeType == 1 && x.firstElementChild) for (const s of x.getElementsByTagName('style')) fixStyle(s);
+      for (const x of m.addedNodes) if (x.localName == 'style') fixStyle(x); else if (x.nodeType == 1) { fixLook(x); if (x.firstElementChild) for (const s of x.querySelectorAll('style,[style*="url("]')) s.localName == 'style' ? fixStyle(s) : fixLook(s); }
     }
   });
   // A style sheet starts to load the moment it is inserted, so it is mapped before that.
   const fixScript = s => { if (!has.call(s, 'src') && A.script.test(get.call(s, 'type') || '')) { const t = s.textContent, n = A.code(t, base()); if (n != t) s.textContent = n; } };
-  const early = x => { if (x && x.localName == 'style') fixStyle(x); else if (x && x.localName == 'script') fixScript(x); else if (x && x.firstElementChild && (x.nodeType == 11 || x.nodeType == 1)) for (const s of x.querySelectorAll('style,script')) s.localName == 'style' ? fixStyle(s) : fixScript(s); };
+  const early = x => { if (x && x.nodeType == 1) fixLook(x); if (x && x.localName == 'style') fixStyle(x); else if (x && x.localName == 'script') fixScript(x); else if (x && x.firstElementChild && (x.nodeType == 11 || x.nodeType == 1)) for (const s of x.querySelectorAll('style,script')) s.localName == 'style' ? fixStyle(s) : fixScript(s); };
   for (const k of ['appendChild', 'insertBefore', 'replaceChild']) wrap(Node.prototype, k, old => function (x, y) { early(x); return arguments.length < 2 ? old.call(this, x) : old.call(this, x, y); });
   for (const P of [E, D, DocumentFragment.prototype]) for (const k of ['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren']) wrap(P, k, old => function (...l) { l.forEach(early); return old.apply(this, l); });
   wrap(E, 'attachShadow', old => function (o) { const r = old.call(this, o); watch.observe(r, {childList: true, subtree: true, attributes: true, attributeFilter: ['style']}); return r; });
