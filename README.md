@@ -22,6 +22,16 @@ To make a file smaller, leave kinds of files out, under **More options** in the 
 
 Files are in the archive as raw bytes, which a web page can hold if it is in the windows-1252 encoding; that saves a quarter against base64. Don't edit or paste such a file as text. `--base64` makes one that survives that.
 
+`--compress smaller` or `smallest` (also in the app) packs scripts, pages, styles, data and WebAssembly with [Vellum](https://github.com/Redgale/Vellum), a compressor made for this. Images, sound and video are compressed already and stay as they are. Such an archive has to unpack itself, which takes from a second to a minute the first time; the browser then keeps the outcome, and the next time is quick.
+
+More that the app and the command can do:
+
+- Several addresses at once, an archive for each: one on each line in the app, or `grand-archiver URL URL... -o FOLDER`.
+- `grand-archiver repack FILE --compress smallest` writes an archive anew without visiting the site; **Make smaller** in the app's list does the same.
+- `grand-archiver extract FILE FOLDER` takes the files out. Scripts are as the archive runs them, with its changes in them.
+- `--exclude /login` leaves out links with that in them, when several pages are archived.
+- `--keep-profile` (**Stay signed in**) keeps the browser's cookies between archives. Sign in once with `--manual`. Such an archive shows what your account sees to whoever opens it.
+
 ## What an archive does
 
 - It makes no requests. The file has a content policy that blocks the network, unless you choose `--live`.
@@ -62,6 +72,8 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
     node skip.mjs       # leaving out kinds of files
+    node compress.mjs   # Vellum, repack, extract
+    node several.mjs    # several addresses, --exclude, --keep-profile
     node bytes.mjs      # files as raw bytes, under several encodings
     node gui.mjs        # the app's window
     node js-corpus.mjs FILE.js...            # rewritten scripts keep their meaning
@@ -77,6 +89,7 @@ These need a Chromium from Playwright. `modes.mjs` also tests Firefox if Playwri
 | `src/scrape.rt` | finds files that others name |
 | `src/js.rt`, `src/html.rt` | rewrite and minify |
 | `src/skip.rt` | leaves out kinds of files, with stand-ins |
+| `src/vellum.rt`, `src/vellum/` | the compressor, taken from its own repository by `tools/sync-vellum.py` |
 | `src/bundle.rt` | writes the archive |
 | `src/gui.rt`, `src/ui/` | the app's window |
 | `src/runtime/runtime.js` | the network, addresses and storage inside an archive |

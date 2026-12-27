@@ -28,11 +28,13 @@ const HELP: &str = "The Grand Archiver
   grand-archiver extract FILE FOLDER     take the files out of an archive
   grand-archiver serve FILE            serve an archive with real threads allowed, instead of imaginary ones
 
-  -o, --out FILE       where to write it (default: a name from the address, here)
+  -o, --out FILE       where to write it (default: a name from the address, here); a folder for several addresses
   --scope SCOPE        page (default), path, host, or site (the host and its subdomains)
   --pages N            the most pages to visit (default 50)
   --wait SECONDS       the most time a page gets to settle (default 30)
   --manual             show the browser and record what you do, until you press Enter
+  --exclude TEXT       don't follow links with this in them, as in /login; can be given more than once
+  --keep-profile       use the same browser profile each time, so that sign-ins last; sign in once with --manual
   --no-play            don't press a game's or a player's start button
   --snapshot           keep how the page looks, without its scripts
   --threads MODE       fake threads for sites that need SharedArrayBuffer: auto (default), on, off
@@ -60,12 +62,12 @@ pub fn archive(mut set: Settings, progress: &Shared) -> Result<String, String> {
     g.size = size;
     g.missed = missed;
     g.out = set.out.clone();
-    g.state = "done".to_string();
     Ok(set.out.clone())
 }
 
 fn command(args: &[String]) -> Result<(), String> {
     let mut set = Settings::new("");
+    let mut list: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -87,6 +89,8 @@ fn command(args: &[String]) -> Result<(), String> {
             }
             "--compress" => { set.compress = level(&value(i)?)?; i += 1; }
             "--base64" => set.base64 = true,
+            "--exclude" => { set.exclude.push(value(i)?); i += 1; }
+            "--keep-profile" => set.keep_profile = true,
             "--manual" => set.manual = true,
             "--no-play" => set.play = false,
             "--snapshot" => set.snapshot = true,
@@ -94,15 +98,30 @@ fn command(args: &[String]) -> Result<(), String> {
             "--links" => set.keep_links = true,
             "--no-minify" => set.minify = false,
             _ if a.starts_with('-') => return Err(format!("unknown option {}", a)),
-            _ => { if !set.url.is_empty() { return Err("only one address at a time".to_string()); } set.url = a.to_string(); }
+            _ => list.push(a.to_string()),
         }
         i += 1;
     }
-    if set.url.is_empty() { return Err("no address given".to_string()); }
+    if list.is_empty() { return Err("no address given".to_string()); }
+    if list.len() == 1 { set.url = list[0].clone(); return one(set); }
+    // Several, one after the other. One that fails doesn't stop the rest.
+    let folder = if set.out.is_empty() { ".".to_string() } else { set.out.clone() };
+    std::fs::create_dir_all(&folder).map_err(|e| format!("can't make {}: {}", folder, e))?;
+    let mut failed = 0;
+    for u in &list {
+        let mut s = set.clone(); s.url = u.clone();
+        println!("{}", u);
+        s.out = bundle::free_name(std::path::Path::new(&folder), u);
+        if let Err(e) = one(s) { println!("error: {}", e); failed += 1; }
+    }
+    if failed > 0 { Err(format!("{} of {} couldn't be archived", failed, list.len())) } else { Ok(()) }
+}
+
+fn one(set: Settings) -> Result<(), String> {
     let progress: Shared = Arc::new(Mutex::new(Progress::new()));
     let p = progress.clone();
     let manual = set.manual;
-    let job = std::thread::spawn(move || { let r = archive(set, &p); if r.is_err() { p.lock().state = "failed".to_string(); } r });
+    let job = std::thread::spawn(move || { let r = archive(set, &p); p.lock().state = if r.is_err() { "failed" } else { "done" }.to_string(); r });
     if manual {
         let p = progress.clone();
         let _ = std::thread::spawn(move || { let mut line = String::new(); let _ = std::io::stdin().read_line(&mut line); p.lock().finish = true; });

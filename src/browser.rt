@@ -68,20 +68,23 @@ fn profile_dir(browser: &str, name: &str) -> PathBuf {
     if let Some(i) = browser.find("flatpak/exports/bin/") {
         return home().join(".var/app").join(&browser[i + 20..]).join("cache").join(name);
     }
-    if name == "window" { data_dir().join("window") } else { std::env::temp_dir().join(name) }
+    if name == "window" || name == "sites" { data_dir().join(name) } else { std::env::temp_dir().join(name) }
 }
 
 #[derive(Clone, Debug, Drop)]
 pub struct Event { pub session: String, pub method: String, pub params: J }
 
 #[derive(Drop)]
-pub struct Browser { child: Child, ws: WebSocket, next: usize, pub events: VecDeque<Event>, pub replies: VecDeque<(usize, Result<J, String>)>, profile: PathBuf, open: bool }
+pub struct Browser { child: Child, ws: WebSocket, next: usize, pub events: VecDeque<Event>, pub replies: VecDeque<(usize, Result<J, String>)>, profile: PathBuf, keep: bool, open: bool }
 
 impl Browser {
-    /// Starts a browser with a profile of its own, so nothing of the user's is seen or kept.
-    pub fn start(path: &str, headless: bool) -> Result<Browser, String> {
-        let profile = profile_dir(path, &format!("grand-archiver-{:016x}", net::random()));
+    /// Starts a browser with a profile of its own, so nothing of the user's is seen or kept. With `keep` it is the same
+    /// one each time, which stays signed in where someone signed in before.
+    pub fn start(path: &str, headless: bool, keep: bool) -> Result<Browser, String> {
+        let profile = if keep { profile_dir(path, "sites") } else { profile_dir(path, &format!("grand-archiver-{:016x}", net::random())) };
         std::fs::create_dir_all(&profile).map_err(|e| format!("can't make {}: {}", profile.display(), e))?;
+        let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
+        let clear = |p: &PathBuf| { if !keep { let _ = std::fs::remove_dir_all(p); } };
         let mut c = Command::new(path);
         c.arg(format!("--user-data-dir={}", profile.display()));
         for a in ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-networking",
@@ -101,13 +104,13 @@ impl Browser {
                 let place = lines.next().unwrap_or("").trim().to_string();
                 if port > 0 && !place.is_empty() { break WebSocket::connect(port, &place); }
             }
-            if let Ok(Some(status)) = child.try_wait() { let _ = std::fs::remove_dir_all(&profile); return Err(format!("the browser stopped at once ({})", status)); }
-            if Instant::now() > end { let _ = child.kill(); let _ = child.wait(); let _ = std::fs::remove_dir_all(&profile); return Err("the browser didn't open its debugging port".to_string()); }
+            if let Ok(Some(status)) = child.try_wait() { clear(&profile); return Err(if keep { "the browser with your sign-ins is still open; close it first".to_string() } else { format!("the browser stopped at once ({})", status) }); }
+            if Instant::now() > end { let _ = child.kill(); let _ = child.wait(); clear(&profile); return Err("the browser didn't open its debugging port".to_string()); }
             std::thread::sleep(Duration::from_millis(50));
         };
         match ws {
-            Ok(ws) => Ok(Browser { child, ws, next: 1, events: VecDeque::new(), replies: VecDeque::new(), profile, open: true }),
-            Err(e) => { let _ = child.kill(); let _ = child.wait(); let _ = std::fs::remove_dir_all(&profile); Err(e) }
+            Ok(ws) => Ok(Browser { child, ws, next: 1, events: VecDeque::new(), replies: VecDeque::new(), profile, keep, open: true }),
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); clear(&profile); Err(e) }
         }
     }
 
@@ -165,6 +168,7 @@ impl Browser {
         while Instant::now() < end { if let Ok(Some(_)) = self.child.try_wait() { break; } std::thread::sleep(Duration::from_millis(50)); }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if self.keep { return; }
         for _ in 0..20 {
             if std::fs::remove_dir_all(&self.profile).is_ok() || !exists(&self.profile) { break; }
             std::thread::sleep(Duration::from_millis(100));

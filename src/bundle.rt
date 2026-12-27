@@ -369,6 +369,14 @@ fn ascii(text: &str, json: bool) -> String {
     o
 }
 
+/// A path in a folder for an archive of an address, that nothing has yet.
+pub fn free_name(folder: &std::path::Path, url: &str) -> String {
+    let name = file_name(&if url.contains("://") { url.to_string() } else { format!("https://{}", url.trim()) });
+    let mut path = folder.join(name.as_str()); let mut k = 2;
+    while std::fs::metadata(&path).is_ok() { path = folder.join(format!("{} ({}).html", &name[..name.len() - 5], k)); k += 1; }
+    path.to_string_lossy().to_string()
+}
+
 /// `example.com-games-chess.html`, from an address.
 pub fn file_name(url: &str) -> String {
     let u = match urls::parse(url) { Some(u) => u, None => return "archive.html".to_string() };

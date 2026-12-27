@@ -25,6 +25,8 @@ pub struct Settings {
     pub live: bool,         // let the archive use the network for what it doesn't have
     pub keep_links: bool,   // links that lead out of the archive still work
     pub skip: Vec<String>,  // kinds of files to leave out, of skip::KINDS
+    pub exclude: Vec<String>, // links with any of these in them aren't followed
+    pub keep_profile: bool, // use one browser profile each time, so that sign-ins last
     pub compress: u8,       // 0: deflate, 1: Vellum's fast level, 2: its best
     pub base64: bool,       // files as text, not as raw bytes
     pub browser: String,
@@ -34,7 +36,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(url: &str) -> Settings {
         Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, snapshot: false, minify: true,
-            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), base64: false, compress: 0, browser: String::new(), out: String::new() }
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
     }
 }
 
@@ -158,7 +160,7 @@ fn none() -> J { J::Obj(Vec::new()) }
 
 pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     let start = urls::parse(&set.url).ok_or_else(|| "that isn't an http or https address".to_string())?;
-    let mut b = Browser::start(&set.browser, !set.manual)?;
+    let mut b = Browser::start(&set.browser, !set.manual, set.keep_profile)?;
     let version = match b.call("", "Browser.getVersion", none(), SHORT) { Ok(v) => v, Err(e) => { b.stop(); return Err(e); } };
     say(progress, &format!("Using {}", version.get("product").str()));
     let agent = version.get("userAgent").str().replace("HeadlessChrome", "Chrome");
@@ -200,7 +202,7 @@ impl Worker {
                     if self.set.scope != Scope::Page && !self.set.manual {
                         for l in links {
                             if let Some(u) = urls::parse(&l) {
-                                if (urls::in_scope(self.set.scope, &scope_from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && seen.insert(u.bare()) { queue.push_back(u.bare()); }
+                                if (urls::in_scope(self.set.scope, &scope_from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && !self.set.exclude.iter().any(|x| u.bare().contains(x.as_str())) && seen.insert(u.bare()) { queue.push_back(u.bare()); }
                             }
                         }
                     }
