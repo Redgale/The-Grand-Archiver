@@ -58,7 +58,7 @@ For those, and for full speed, choose **Open with real threads** in the app, or 
 
 ## Sites it was tried on
 
-In December 2026 these opened from the file with the network off and did their main thing: Temple Run 2, Level Devil and Drive Mad on Poki, Paper Minecraft on Scratch, Watris on WASM-4, 2048, Pyodide's Python console, VS Code for the web, tldraw, Excalidraw, Squoosh, Desmos, GeoGebra, the Babylon.js playground, three.js and WebGL demos, Svelte's tutorial with its compiler, OpenStreetMap at one place, a YouTube video, and articles, shops, news and documentation from Wikipedia, GitHub, Stack Overflow, MDN, the BBC and others. "Opened" means that a person or a script looked at the page; no game was played to its end.
+In December 2026 these opened from the file with the network off and did their main thing: Temple Run 2, Level Devil and Drive Mad on Poki, Paper Minecraft on Scratch, Watris on WASM-4, 2048, Pyodide's Python console, VS Code for the web, tldraw, Excalidraw, Squoosh, Desmos, GeoGebra, the Babylon.js playground, three.js and WebGL demos, Svelte's tutorial with its compiler, OpenStreetMap at one place, a 19-second YouTube video, and articles, shops, news and documentation from Wikipedia, GitHub, Stack Overflow, MDN, the BBC and others. "Opened" means that a person or a script looked at the page; no game was played to its end.
 
 These didn't work by themselves:
 
@@ -68,7 +68,7 @@ These didn't work by themselves:
 
 ## Limits
 
-- Anything a server has to do: search, logins, multiplayer, video streams such as YouTube's.
+- Anything a server has to do: search, logins, multiplayer. Of a streamed video, as on YouTube, only what loaded is kept, which can be all of a short clip but not of a long one.
 - Files that never loaded and that no saved file names. Record by hand to get them.
 - Games that check their own code for changes refuse to run (Cryzen.io is one). That is left as it is.
 - Archives hold the whole site in memory, so very large ones open slowly.
