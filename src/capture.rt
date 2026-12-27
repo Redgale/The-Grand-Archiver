@@ -350,10 +350,18 @@ impl Worker {
     /// Waits until the network has been still for `still` milliseconds.
     fn settle(&mut self, still: u64, most: Duration) -> Result<(), String> {
         let end = Instant::now() + most;
+        let mut asked = 0;
         self.quiet = Instant::now();
         while Instant::now() < end && !self.finished() {
             self.turn(Duration::from_millis(50))?;
-            if self.busy() == 0 && self.quiet.elapsed().as_millis() as u64 >= still { break; }
+            if self.busy() > 0 || (self.quiet.elapsed().as_millis() as u64) < still { continue; }
+            // Asking for nothing can also mean that the page is still at work on what it has, as on a slow computer.
+            if asked == 3 { break; }
+            asked += 1;
+            let t = Instant::now(); let s = self.session.clone();
+            let _ = self.evaluate(&s, "new Promise(r=>requestIdleCallback(()=>r(1),{timeout:2500}))", Duration::from_secs(8));
+            if t.elapsed() < Duration::from_millis(250) && self.b.events.is_empty() { break; }
+            self.quiet = Instant::now();
         }
         Ok(())
     }

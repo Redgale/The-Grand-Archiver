@@ -207,7 +207,7 @@ function GA_install(A, me) {
   def(G, '__ga_me', M); def(G, '__ga_self', G);
   const base = () => { if (W) { const b = document.baseURI; if (/^https?:/.test(b)) return b; } return url.href; };
   const abs = u => { u = String(u); try { return new N.URL(u, base()).href; } catch { return u; } };
-  const isWindow = t => { try { return t != null && typeof t == 'object' && t.window === t && 'postMessage' in t; } catch { return true; } };
+  const isWindow = t => { try { return !!W && t != null && typeof t == 'object' && t.window === t && 'postMessage' in t; } catch { return true; } };
   const isMain = W && G === G.top;
   const debug = (...x) => { (A.log ||= []).push(x.join(' ')); if (A.log.length > 500) A.log.shift(); };
 
