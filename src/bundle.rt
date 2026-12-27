@@ -85,7 +85,7 @@ fn pack_all(files: Vec<Vec<u8>>) -> Vec<Blob> {
 /// Packs what can be packed with Vellum: files of a kind together, in pieces that a browser can unpack side by side.
 /// Tells the order of the files, and gives the pieces.
 fn squeeze(blobs: &Vec<Blob>, kinds: &Vec<Kind>, level: Level, progress: &Shared) -> (Vec<usize>, Vec<Vec<u8>>) {
-    let most = if level == Level::Best { 4 << 20 } else { 8 << 20 };
+    let most = if level == Level::Best { 4 << 20 } else { 2 << 20 };
     let all = [Kind::Page, Kind::Script, Kind::Style, Kind::Json, Kind::Data, Kind::Code];
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for k in all.iter() { let mut g = Vec::new(); for i in 0..blobs.len() { if kinds[i] == *k && blobs[i].deflated { g.push(i); } } groups.push(g); }

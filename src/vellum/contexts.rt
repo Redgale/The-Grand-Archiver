@@ -9,7 +9,7 @@ pub const TEXT: usize = 24;  // where those for text start
 pub const CODE: usize = 72;  // where those for wasm start
 
 #[derive(Drop)]
-pub struct Contexts { pub h: [u32; POOL], pub c4: u64, c8: u64, t: Text, n: Nest, w: Wasm, pub which: u8 }
+pub struct Contexts { pub h: [u32; POOL], pub c4: u64, c8: u64, t: Text, n: Nest, v: Names, w: Wasm, pub which: u8 }
 
 #[derive(Drop)]
 struct Open { c: u8, word: u32, at: u32 }
@@ -72,6 +72,46 @@ impl Nest {
         let t = if self.twin != 0 { hist[(self.twin - 1) as usize] as u32 + 1 } else { 0 };
         h[7] = mix(t, c1); h[8] = mix(mix(t, g.before), w); h[9] = mix(g.last, c1); h[10] = mix(mix(w, (g.tokens & 0xFFF) as u32), up.before);
         h[11] = mix(mix(w, (g.tokens & 0xFFFFFF) as u32), g.before); h[12] = mix(t, w); h[13] = mix(mix(w, (up.tokens & 0xFFFFFF) as u32), (g.tokens & 0xFFF) as u32);
+    }
+}
+
+pub const NAMES: usize = 114; // where the contexts of names start
+
+/// Names as minified code uses them: short ones stand for variables, and mean little beyond the function that they are in.
+#[derive(Drop)]
+struct Names { word: u32, len: u32, short: [u32; 4], owner: u32, prop: u32, before: u32, after: Vec<u32>, foretold: u32, params: u32, in_params: bool, value_at: Vec<u32>, twin: u32, key: u32, wide: u32 }
+
+impl Names {
+    fn new() -> Names { Names { word: 0, len: 0, short: [0; 4], owner: 0, prop: 0, before: 0, after: vec![0; 4096], foretold: 0, params: 0, in_params: false, value_at: vec![0; 65536], twin: 0, key: 0, wide: 0 } }
+    fn byte(&mut self, c: u8, at: u32) {
+        if self.twin != 0 { self.twin += 1; }
+        if class(c) <= 4 { self.word = if self.len == 0 { mix(c as u32, 5) } else { mix(self.word, c as u32) }; self.len += 1; return; }
+        if self.len > 0 {
+            let w = self.word;
+            if self.before == b'.' as u32 { self.prop = w; }
+            else if self.len <= 2 {
+                self.after[(mix(self.short[0], self.short[1]) >> 20) as usize] = w;
+                self.short = [w, self.short[0], self.short[1], self.short[2]];
+                self.foretold = self.after[(mix(self.short[0], self.short[1]) >> 20) as usize];
+                if self.in_params { self.params = mix(self.params, w); }
+            } else { self.wide = w; }
+            if c == b'.' { self.owner = w; }
+            if c == b'(' && self.wide == w { self.in_params = true; self.params = 0; }
+            if c == b':' || c == b'=' || c == b'"' { self.key = w; }
+        }
+        if c == b')' { self.in_params = false; }
+        if c == b':' || c == b'=' { let e = &mut self.value_at[(self.key >> 16) as usize]; self.twin = *e; *e = at; }
+        else if c == b';' || c == b',' || c == b'}' { self.twin = 0; }
+        self.len = 0; self.word = 0;
+        if c > 32 { self.before = c as u32; }
+    }
+    fn compute(&self, h: &mut [u32], hist: &[u8], c1: u32) {
+        let w = mix(self.word, if self.len == 0 { self.before } else { 0 }); let s = &self.short;
+        h[0] = mix(w, s[0]); h[1] = mix(h[0], s[1]); h[2] = mix(h[1], s[2]); h[3] = mix(mix(w, self.foretold), 3);
+        h[4] = mix(mix(w, self.params), 4); h[5] = mix(mix(w, self.owner), self.before); h[6] = mix(mix(w, self.prop), self.before); h[7] = mix(h[6], s[0]);
+        let t = if self.twin != 0 { hist[(self.twin - 1) as usize] as u32 + 1 } else { 0 };
+        h[8] = mix(mix(t, c1), 8); h[9] = mix(mix(t, self.key), w); h[10] = mix(mix(self.key, w), c1); h[11] = mix(mix(w, self.wide), self.before);
+        h[12] = mix(mix(t, w), 12); h[13] = mix(mix(w, self.prop), self.wide);
     }
 }
 
@@ -148,7 +188,7 @@ impl Text {
 }
 
 impl Contexts {
-    pub fn new(which: u8) -> Contexts { Contexts { h: [0; POOL], c4: 0, c8: 0, t: Text::new(), n: Nest::new(), w: Wasm::new(), which } }
+    pub fn new(which: u8) -> Contexts { Contexts { h: [0; POOL], c4: 0, c8: 0, t: Text::new(), n: Nest::new(), v: Names::new(), w: Wasm::new(), which } }
 
     /// Whether what follows is no code: a module's data, names or constants.
     pub fn in_data(&self) -> bool { matches!(self.w.field, Field::Data | Field::Other | Field::Raw) }
@@ -157,7 +197,7 @@ impl Contexts {
     pub fn byte(&mut self, c: u8, hist: &[u8]) {
         self.c8 = self.c8 << 8 | self.c4 >> 56;
         self.c4 = self.c4 << 8 | c as u64;
-        if self.which & 1 != 0 { self.t.byte(c, self.c4, hist); self.n.byte(c, (self.c4 >> 8) as u8, hist.len() as u32); }
+        if self.which & 1 != 0 { self.t.byte(c, self.c4, hist); self.n.byte(c, (self.c4 >> 8) as u8, hist.len() as u32); self.v.byte(c, hist.len() as u32); }
         if self.which & 2 != 0 { self.w.byte(c); }
     }
 
@@ -174,7 +214,7 @@ impl Contexts {
         let al = hist.len() as u32 & 3;
         h[20] = al; h[21] = mix((c >> 24 & 255) as u32, al); h[22] = mix((c >> 8 & 0xFFFFFF) as u32, al); h[23] = mix((c >> 56) as u32, al);
         if self.which & 1 != 0 {
-            self.n.compute(&mut h[NEST..], hist, c1);
+            self.n.compute(&mut h[NEST..], hist, c1); self.v.compute(&mut h[NAMES..], hist, c1);
             let t = &self.t; let h = &mut h[TEXT..CODE];
             let (top, tw, ta) = t.top();
             let w0 = mix(t.word, if t.wlen == 0 { t.gap } else { 0 });

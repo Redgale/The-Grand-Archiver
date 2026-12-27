@@ -2,6 +2,7 @@
 //
 //   const files = await Vellum.unpack([Uint8Array, ...], wasm, share => bar.value = share);
 //
+// Each worker takes up to about 150 MB while it runs, so there are fewer of them where memory is short.
 // `wasm` holds the bytes of vellum.wasm. `share` goes from 0 to 1.
 const Vellum = {
   worker: function () {
@@ -21,7 +22,7 @@ const Vellum = {
   },
   // The size that a packed file will have.
   size(d) { let i = 1, n = 0, k = 1; if (d[0] != 15 && d[0] & 8) while (d[i++] > 127); for (;; k *= 128) { const b = d[i++]; n += (b & 127) * k; if (b < 128) return n; } },
-  unpack(list, wasm, progress = () => {}, most = Math.min(navigator.hardwareConcurrency || 4, 8)) {
+  unpack(list, wasm, progress = () => {}, most = Math.min(navigator.hardwareConcurrency || 4, navigator.deviceMemory || 8, 8)) {
     if (!list.length) return Promise.resolve([]);
     const url = URL.createObjectURL(new Blob(['(' + Vellum.worker + ')()'], {type: 'text/javascript'})), sizes = list.map(Vellum.size), total = sizes.reduce((a, b) => a + b, 0) || 1, got = list.map(() => 0), out = [];
     // The longest first, so that no worker is left alone with it at the end.

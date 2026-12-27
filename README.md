@@ -22,7 +22,15 @@ To make a file smaller, leave kinds of files out, under **More options** in the 
 
 Files are in the archive as raw bytes, which a web page can hold if it is in the windows-1252 encoding; that saves a quarter against base64. Don't edit or paste such a file as text. `--base64` makes one that survives that.
 
-`--compress smaller` or `smallest` (also in the app) packs scripts, pages, styles, data and WebAssembly with [Vellum](https://github.com/Redgale/Vellum), a compressor made for this. Images, sound and video are compressed already and stay as they are. Such an archive has to unpack itself, which takes from a second to a minute the first time; the browser then keeps the outcome, and the next time is quick.
+`--compress smaller` or `smallest` (also in the app) packs scripts, pages, styles, data and WebAssembly with [Vellum](https://github.com/Redgale/Vellum), a compressor made for this. Images, sound and video are compressed already and stay as they are. Such an archive has to unpack itself, the first time, and the browser keeps the outcome. As an example, the Poki page of Temple Run 2, on a laptop with 8 cores:
+
+| `--compress` | Size | Time to pack | First opening | After that |
+|---|--:|--:|--:|--:|
+| `normal` | 16.5 MB | 1 s | 1 s | 1 s |
+| `smaller` | 14.4 MB | 15 s | 17 s | 0.7 s |
+| `smallest` | 14.0 MB | 54 s | 64 s | 0.7 s |
+
+Most of that page is images and sound. The more of a site is code and text, the more it gains.
 
 More that the app and the command can do:
 

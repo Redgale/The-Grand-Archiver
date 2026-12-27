@@ -99,9 +99,9 @@ fn dot(w: &[f32], x: &[f32]) -> f32 {
 fn train(w: &mut [f32], x: &[f32], e: f32) { for (w, x) in w.chunks_exact_mut(8).zip(x.chunks_exact(8)) { for i in 0..8 { w[i] += x[i] * e; } } }
 
 /// What to build a model from: which contexts to look things up by, and which circumstances to pick weights by. A module
-/// has a second list for its data.
+/// has a second list for its data. Matches as long as `ride` are followed without asking anything else.
 #[derive(Clone, Debug, Drop)]
-pub struct Plan { pub contexts: Vec<u8>, pub sets: Vec<u8> }
+pub struct Plan { pub contexts: Vec<u8>, pub sets: Vec<u8>, pub ride: u32 }
 
 /// All that is learned for one plan, save for the histories.
 #[derive(Drop)]
@@ -155,20 +155,22 @@ impl Model {
         let t = Tables::new();
         let line = |n: usize| { let mut v = vec![0u16; n * 33]; for i in 0..n { for j in 0..33 { v[i * 33 + j] = t.squash[((j as i32 - 16) * 128 + 2048).clamp(1, 4095) as usize]; } } v };
         let apm = [line(1024), line(65536), line(16384)];
+        let ride = plans[0].ride; let (pairs, few) = if ride < 100 { (22, 2) } else { (23, 3) };
         let mut which = 0;
         for p in &plans { for c in &p.contexts { which |= if *c >= 24 && *c < 72 || *c >= 100 { 1 } else if *c >= 72 { 2 } else { 0 }; } for c in &p.sets { which |= if *c >= 40 { 2 } else if *c >= 20 { 1 } else { 0 }; } }
         if plans.len() > 1 { which |= 2; }
         let mut banks = Vec::new(); for p in plans { banks.push(Bank::new(p, &t)); }
         let mut m = Model {
-            hist: Vec::with_capacity(size), c: Contexts::new(which), n: banks[0].contexts.len(), banks, k: 0, c0: 1, bit: 0,
-            table: vec![0; (1usize << bits) + 64], mask: (1usize << bits) - 1, slot: [0; MAX], state: [0; MAX],
-            bytes: vec![0; 1usize << (bits - 2)], byte_at: [0; MAX], seen: [0; MAX], run_used: [0; MAX], pair_map: vec![1 << 31; 1 << 22.0 as u32], pair_key: [0; MAX], pair_row: [0; MAX], pair_used: [0; MAX],
-            pair_shift: 32 - 22.0 as u32,
+            hist: Vec::with_capacity(size.min(1 << 26)), // a damaged file may claim any size
+             c: Contexts::new(which), n: banks[0].contexts.len(), banks, k: 0, c0: 1, bit: 0,
+            table: vec![0; (1usize << bits) + 16 * MAX], mask: (1usize << bits) - 1, slot: [0; MAX], state: [0; MAX],
+            bytes: vec![0; 1usize << (bits - few)], byte_at: [0; MAX], seen: [0; MAX], run_used: [0; MAX], pair_map: vec![1 << 31; 1 << pairs], pair_key: [0; MAX], pair_row: [0; MAX], pair_used: [0; MAX],
+            pair_shift: 32 - pairs,
             heads: [vec![0; 1 << 20], vec![0; 1 << 20]], ptr: [0; 2], len: [0; 2], match_map: vec![1 << 31; 2 * 64 * 2], match_at: [0; 2],
             x: [0.0; INPUTS], used: 0,
             last_at: 0,
             rate: 0.02, floor: 0.008, rate_last: 0.001, power: 1.0, norm: 1.0,
-            apm, apm_at: [0; 3], riding: false, ride_map: vec![(65000 << 16) | 20; 64], ride_at: 0, ride: 400.0 as u32, p_mix: 32768, p: 32768, t,
+            apm, apm_at: [0; 3], riding: false, ride_map: vec![(65000 << 16) | 20; 64], ride_at: 0, ride, p_mix: 32768, p: 32768, t,
         };
         if left > 0 { m.c.resume(left); }
         m.start_byte(); m.guess(); m
@@ -198,6 +200,14 @@ impl Model {
         let part = self.c0.wrapping_mul(0x9E3D_79B9);
         for i in 0..self.n {
             self.pair_row[i] = (self.pair_key[i].wrapping_add(part).wrapping_mul(PHI) >> self.pair_shift) as usize & !15;
+            // Most contexts come only once. So the first time only the byte is kept, and the histories are made up from it
+            // when the context comes again. Until then it has a drawer that is thrown away.
+            let seen = self.seen[i];
+            if seen >> 16 & 255 == 0 {
+                let a = self.mask + 1 + 16 * i;
+                self.table[a..a + 16].fill(0); self.slot[i] = a;
+                continue;
+            }
             let h = mix(self.c.h[self.banks[self.k].contexts[i] as usize].wrapping_add(part), (i + self.k * MAX) as u32 + 1);
             let check = (h >> 24) as u8 | 1;
             let at = (h as usize).wrapping_mul(16) & self.mask & !15;
@@ -210,7 +220,12 @@ impl Model {
                 let worth = if self.table[a] == 0 { 0 } else { 1 + self.t.count[s * 2] as u32 + self.t.count[s * 2 + 1] as u32 };
                 if worth < low { low = worth; best = a; }
             }
-            if !found { self.table[best..best + 16].fill(0); self.table[best] = check; }
+            if !found {
+                self.table[best..best + 16].fill(0); self.table[best] = check;
+                let was = seen & 255 | 256; // the byte that came last
+                let nibble = if self.c0 == 1 { was >> 4 & 15 } else if was >> 4 == self.c0 { was & 15 } else { 16 };
+                if nibble < 16 { let mut n = 1usize; for k in (0..4).rev() { let y = (nibble >> k & 1) as usize; self.table[best + n] = self.t.next[y]; n = n * 2 + y; } }
+            }
             self.slot[i] = best;
         }
     }
