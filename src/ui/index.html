@@ -70,7 +70,7 @@ const list = async () => {
     b.textContent = a.title || a.name; s.textContent = a.name + ', ' + size(a.size);
     const btn = (t, f, hint) => { const x = document.createElement('button'); x.textContent = t; if (hint) x.title = hint; x.onclick = () => f().catch(fail); r.append(x); };
     btn('Open', () => api('open', {name: a.name})); if (a.isolated) btn('Open with real threads', () => api('serve', {name: a.name}), 'Serves the file from this app, so that the browser allows SharedArrayBuffer. Faster than imaginary threads.');
-    if (!a.small && a.size > 200000) btn('Make smaller', () => { shown = 0; $('log').textContent = ''; return api('shrink', {name: a.name}); }, 'Compresses it anew, as hard as possible. It then takes longer to open the first time.');
+    if (!a.small && a.size > 200000) btn('Make smaller', () => { shown = 0; $('log').textContent = ''; return api('shrink', {name: a.name}).then(() => { last = 'started'; }); }, 'Compresses it anew, as hard as possible. It then takes longer to open the first time.');
     d.append(b, s, r); $('list').append(d);
   }
 };
@@ -104,7 +104,7 @@ const poll = async () => {
 };
 $('form').onsubmit = async e => {
   e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
-  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); }
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
   catch (x) { fail(x); $('go').disabled = false; }
 };
 $('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };
