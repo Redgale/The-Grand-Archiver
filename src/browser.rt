@@ -3,9 +3,62 @@
 use crate::json::{self, J};
 use crate::net::{self, WebSocket};
 use std::collections::VecDeque;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Set when the app ends. Nothing waits for a browser any more then, so that it can be closed at once.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+pub fn close_all() { CLOSING.store(true, Ordering::SeqCst); }
+fn closing() -> bool { CLOSING.load(Ordering::SeqCst) }
+
+/// In a profile: the port that whoever started its browser listens on, for as long as they run.
+const OWNER: &str = "grand-archiver-owner";
+
+fn answers(port: u16) -> bool {
+    let a: SocketAddr = match format!("127.0.0.1:{}", port).parse() { Ok(a) => a, Err(_) => return false };
+    port > 0 && TcpStream::connect_timeout(&a, Duration::from_millis(500)).is_ok()
+}
+
+/// Closes the browser of a profile if the program that started it is gone. Says whether the profile is free now.
+fn release(profile: &Path) -> bool {
+    let owner = std::fs::read_to_string(profile.join(OWNER)).ok().and_then(|t| t.trim().parse::<u16>().ok());
+    if let Some(p) = owner { if answers(p) { return false; } }
+    let text = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap_or_default();
+    let mut lines = text.lines();
+    let port: u16 = lines.next().unwrap_or("").trim().parse().unwrap_or(0);
+    let place = lines.next().unwrap_or("").trim().to_string();
+    if !answers(port) { return true; }
+    // Earlier versions didn't say who started a browser, so it may still be in use.
+    if owner.is_none() { return false; }
+    // The place holds a random name, so nothing but that browser takes this.
+    if let Ok(mut ws) = WebSocket::connect(port, &place) { let _ = ws.send("{\"id\":1,\"method\":\"Browser.close\"}"); let _ = ws.receive(Duration::from_secs(2)); }
+    let end = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < end { if !answers(port) { return true; } std::thread::sleep(Duration::from_millis(100)); }
+    false
+}
+
+/// Cleans up after recordings that were killed: closes their browsers and removes the profiles.
+pub fn sweep() {
+    for p in versions(&std::env::temp_dir(), "grand-archiver-") {
+        let m = match std::fs::symlink_metadata(&p) { Ok(m) => m, Err(_) => continue };
+        // One without an owner may just be in the making.
+        let old = match m.modified() { Ok(t) => match t.elapsed() { Ok(d) => d.as_secs() > 3600, Err(_) => false }, Err(_) => false };
+        if !m.is_dir() || !(old || exists(&p.join(OWNER))) || !release(&p) { continue; }
+        remove(&p);
+    }
+}
+
+/// A browser that has just ended may still hold some of its files.
+fn remove(p: &Path) {
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(p).is_ok() || !exists(p) { break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 pub fn is_windows() -> bool { std::path::MAIN_SEPARATOR == '\\' }
 fn env(name: &str) -> String { std::env::var(name).unwrap_or_default() }
@@ -75,14 +128,18 @@ fn profile_dir(browser: &str, name: &str) -> PathBuf {
 pub struct Event { pub session: String, pub method: String, pub params: J }
 
 #[derive(Drop)]
-pub struct Browser { child: Child, ws: WebSocket, next: usize, pub events: VecDeque<Event>, pub replies: VecDeque<(usize, Result<J, String>)>, profile: PathBuf, keep: bool, open: bool }
+pub struct Browser { child: Child, ws: WebSocket, next: usize, pub events: VecDeque<Event>, pub replies: VecDeque<(usize, Result<J, String>)>, profile: PathBuf, keep: bool, open: bool, owner: Option<TcpListener> }
 
 impl Browser {
     /// Starts a browser with a profile of its own, so nothing of the user's is seen or kept. With `keep` it is the same
     /// one each time, which stays signed in where someone signed in before.
     pub fn start(path: &str, headless: bool, keep: bool) -> Result<Browser, String> {
         let profile = if keep { profile_dir(path, "sites") } else { profile_dir(path, &format!("grand-archiver-{:016x}", net::random())) };
+        std::thread::spawn(sweep);
         std::fs::create_dir_all(&profile).map_err(|e| format!("can't make {}: {}", profile.display(), e))?;
+        if keep { let _ = release(&profile); }
+        let owner = TcpListener::bind("127.0.0.1:0").ok();
+        if let Some(l) = &owner { if let Ok(a) = l.local_addr() { let _ = std::fs::write(profile.join(OWNER), format!("{}", a.port())); } }
         let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
         let clear = |p: &PathBuf| { if !keep { let _ = std::fs::remove_dir_all(p); } };
         let mut c = Command::new(path);
@@ -105,11 +162,11 @@ impl Browser {
                 if port > 0 && !place.is_empty() { break WebSocket::connect(port, &place); }
             }
             if let Ok(Some(status)) = child.try_wait() { clear(&profile); return Err(if keep { "the browser with your sign-ins is still open; close it first".to_string() } else { format!("the browser stopped at once ({})", status) }); }
-            if Instant::now() > end { let _ = child.kill(); let _ = child.wait(); clear(&profile); return Err("the browser didn't open its debugging port".to_string()); }
+            if Instant::now() > end || closing() { let _ = child.kill(); let _ = child.wait(); clear(&profile); return Err("the browser didn't open its debugging port".to_string()); }
             std::thread::sleep(Duration::from_millis(50));
         };
         match ws {
-            Ok(ws) => Ok(Browser { child, ws, next: 1, events: VecDeque::new(), replies: VecDeque::new(), profile, keep, open: true }),
+            Ok(ws) => Ok(Browser { child, ws, next: 1, events: VecDeque::new(), replies: VecDeque::new(), profile, keep, open: true, owner }),
             Err(e) => { let _ = child.kill(); let _ = child.wait(); clear(&profile); Err(e) }
         }
     }
@@ -126,6 +183,7 @@ impl Browser {
 
     /// Takes in one message, if one comes in time.
     pub fn pump(&mut self, wait: Duration) -> Result<bool, String> {
+        if closing() { return Err("the browser is closed, as the app ends".to_string()); }
         let data = match self.ws.receive(wait) { Ok(Some(d)) => d, Ok(None) => return Ok(false), Err(e) => { self.open = false; return Err(e); } };
         let mut m = json::parse(&data)?;
         if !m.get("id").is_null() {
@@ -163,16 +221,13 @@ impl Browser {
     }
 
     pub fn stop(&mut self) {
-        if self.open { let _ = self.call("", "Browser.close", J::Obj(Vec::new()), Duration::from_secs(3)); }
+        if self.open && !closing() { let _ = self.call("", "Browser.close", J::Obj(Vec::new()), Duration::from_secs(3)); }
         let end = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < end { if let Ok(Some(_)) = self.child.try_wait() { break; } std::thread::sleep(Duration::from_millis(50)); }
+        while Instant::now() < end && !closing() { if let Ok(Some(_)) = self.child.try_wait() { break; } std::thread::sleep(Duration::from_millis(50)); }
         let _ = self.child.kill();
         let _ = self.child.wait();
         if self.keep { return; }
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.profile).is_ok() || !exists(&self.profile) { break; }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        remove(&self.profile);
     }
 }
 

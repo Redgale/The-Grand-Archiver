@@ -146,6 +146,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     node everything.mjs # --everything, with files hidden in many ways
     node source.mjs     # scripts that read their own text, and pictures in other sizes
     node parts.mjs      # what a site is made of, and leaving parts of it out
+    node closing.mjs    # no browser stays behind when the app ends
     node names.mjs      # files whose names a script puts together
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
