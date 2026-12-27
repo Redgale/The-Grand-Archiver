@@ -1,0 +1,115 @@
+//! Decides which files go into an archive: by kind, by address, by hand from a list, or only those of a page's game.
+
+use crate::capture::{Capture, Res, Settings};
+use crate::codec;
+use crate::html;
+use crate::json::{self, J};
+use crate::skip;
+use std::collections::HashSet;
+
+/// One line of the list. A part is a button of the page, which isn't a file but can be kept beside a game.
+#[derive(Clone, Debug, Drop)]
+pub struct Row { pub url: String, pub name: String, pub kind: String, pub size: usize, pub on: bool, pub fixed: bool, pub far: bool, pub dropped: bool, pub res: usize, pub part: bool }
+
+/// The kind of a file, for all files. `skip::kind` only knows those that can be left out safely.
+pub fn label(r: &Res) -> String {
+    let k = skip::kind(r);
+    if !k.is_empty() { return k.to_string(); }
+    if r.kind == "Document" { "pages" } else if r.kind == "Script" || r.mime.contains("javascript") { "scripts" } else { "data" }.to_string()
+}
+
+fn has(list: &[String], text: &str) -> bool { let t = text.to_lowercase(); list.iter().any(|x| t.contains(x.to_lowercase().as_str())) }
+
+/// Everything that was captured, ticked as the settings say.
+pub fn plan(cap: &Capture, set: &Settings) -> Vec<Row> {
+    let game = !cap.game.is_null();
+    let mut rows = Vec::new();
+    for (i, r) in cap.res.iter().enumerate() {
+        if !r.redirect.is_empty() || !crate::bundle::belongs(r) { continue; }
+        let kind = label(r);
+        let far = cap.outside.contains_key(&r.url);
+        let fixed = r.kind == "Document" && cap.pages.iter().any(|p| crate::urls::strip_hash(&p.url) == r.url);
+        let dropped = !fixed && has(&set.drop, &r.url);
+        let on = fixed || (!dropped && (has(&set.keep, &r.url) || !(set.skip.contains(&kind) || (game && far))));
+        let path = r.url.split('?').next().unwrap_or("").trim_end_matches('/');
+        rows.push(Row { url: r.url.clone(), name: path.rsplit('/').next().unwrap_or("").to_string(), kind, size: r.body.len(), on, fixed, far, dropped, res: i, part: false });
+    }
+    if game {
+        for (i, p) in cap.game.get("parts").arr().iter().enumerate() {
+            if !p.get("button").bool() { continue; }
+            let name = p.get("label").str().to_string();
+            rows.push(Row { url: String::new(), on: has(&set.keep, &name), name, kind: "buttons".to_string(), size: 0, fixed: false, far: true, dropped: false, res: i, part: true });
+        }
+    }
+    rows
+}
+
+/// Carries the choice out. `cap.off` then tells what to leave out, and `cap.only` what the archive shows.
+pub fn apply(cap: &mut Capture, rows: &[Row]) {
+    let mut off = vec![false; cap.res.len()];
+    for r in rows { if !r.part { off[r.res] = !r.on; } }
+    if cap.game.is_null() { cap.off = off; return; }
+    let game = cap.game.clone();
+    // What is kept beside the game: buttons that were ticked, and whatever shows a picture that was ticked.
+    let pictures: HashSet<String> = rows.iter().filter(|r| !r.part && r.far && r.on && r.kind == "images").map(|r| r.url.clone()).collect();
+    let mut picks: Vec<J> = Vec::new();
+    let mut need: HashSet<String> = HashSet::new();
+    let mut used: HashSet<usize> = HashSet::new();
+    for i in game.get("own").arr() { used.insert(i.num() as usize); }
+    for u in game.get("assets").arr() { need.insert(u.str().to_string()); }
+    for (i, p) in game.get("parts").arr().iter().enumerate() {
+        let ticked = rows.iter().any(|r| r.part && r.on && r.res == i);
+        if !ticked && !p.get("files").arr().iter().any(|f| pictures.contains(f.str())) { continue; }
+        for x in p.get("rules").arr() { used.insert(x.num() as usize); }
+        for u in p.get("assets").arr() { need.insert(u.str().to_string()); }
+        picks.push(json::obj(vec![("ways", p.get("ways").clone()), ("w", p.get("w").clone()), ("h", p.get("h").clone()), ("solid", p.get("solid").clone()), ("hidden", p.get("hidden").clone()), ("back", p.get("back").clone())]));
+    }
+    let main = crate::urls::strip_hash(&cap.pages[0].url).to_string();
+    if game.get("kind").str() == "frame" && picks.is_empty() && !game.get("talks").bool() {
+        // Nothing of the page is wanted, so a bare one that holds the game's frame takes its place.
+        let res = std::mem::take(&mut cap.res);
+        let mut left = Vec::new();
+        for (i, r) in res.into_iter().enumerate() {
+            if r.url == main && r.method == "GET" { left.push((bare(&game, &main, &cap.pages[0].title), false)); continue; }
+            if cap.outside.contains_key(&r.url) && (off[i] || !r.redirect.is_empty()) { continue; }
+            left.push((r, off[i]));
+        }
+        cap.off = Vec::new();
+        for (r, o) in left { cap.res.push(r); cap.off.push(o); }
+        return;
+    }
+    // The page's own code has to run, as it is what makes the buttons work or draws the game.
+    for r in rows { if !r.part && !r.dropped && off[r.res] {
+        let page = match cap.outside.get(&r.url) { Some(p) => *p, None => false };
+        if need.contains(&r.url) || (page && matches!(r.kind.as_str(), "scripts" | "text" | "data" | "pages")) { off[r.res] = false; }
+    } }
+    let mut rules: Vec<(usize, usize)> = Vec::new();
+    let all = game.get("rules").arr();
+    for i in used { if i < all.len() { rules.push((all[i].arr()[0].num() as usize, i)); } }
+    rules.sort();
+    let mut css = String::new();
+    for (_, i) in rules { css.push_str(all[i].arr()[1].str()); css.push('\n'); }
+    let http = game.get("kind").str() == "frame";
+    cap.only = json::obj(vec![("ways", game.get("ways").clone()), ("src", json::s(if http { game.get("src").str() } else { "" })), ("frame", J::Bool(game.get("frame").bool())), ("w", game.get("w").clone()), ("h", game.get("h").clone()), ("css", json::s(&css)), ("picks", J::Arr(picks))]);
+    cap.off = off;
+}
+
+fn bare(game: &J, url: &str, title: &str) -> Res {
+    let text = |t: &str| html::encode(t).replace('<', "&lt;");
+    let mut attrs = String::new();
+    for (k, v) in game.get("attrs").items() { attrs.push_str(&format!(" {}=\"{}\"", k, text(v.str()))); }
+    let page = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title><style>html,body{{margin:0;height:100%;overflow:hidden;background:#101114}}iframe{{display:block;border:0;width:100%;height:100%}}</style></head><body><iframe src=\"{}\"{} allowfullscreen></iframe></body></html>", text(title), text(game.get("src").str()), attrs);
+    Res { url: url.to_string(), method: "GET".to_string(), post: String::new(), kind: "Document".to_string(), status: 200, mime: "text/html".to_string(), headers: Vec::new(), redirect: String::new(), body: page.into_bytes() }
+}
+
+/// The list for the app's window, and small pictures to show in it.
+pub fn list(cap: &Capture, rows: &[Row]) -> (J, Vec<String>) {
+    let mut out = Vec::new(); let mut small = Vec::new();
+    for r in rows {
+        let res = if r.part { None } else { Some(&cap.res[r.res]) };
+        let show = match res { Some(x) => r.kind == "images" && !x.body.is_empty() && x.body.len() <= 2000000 && x.status < 400, None => false };
+        small.push(match res { Some(x) if show => format!("data:{};base64,{}", if x.mime.starts_with("image/") { x.mime.as_str() } else { "image/png" }, codec::b64(&x.body)), _ => String::new() });
+        out.push(json::obj(vec![("url", json::s(&r.url)), ("name", json::s(&r.name)), ("kind", json::s(&r.kind)), ("size", json::n(r.size)), ("on", J::Bool(r.on)), ("fixed", J::Bool(r.fixed)), ("far", J::Bool(r.far)), ("pic", J::Bool(show))]));
+    }
+    (J::Arr(out), small)
+}

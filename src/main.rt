@@ -4,6 +4,7 @@ mod vellum;
 mod browser;
 mod bundle;
 mod capture;
+mod choose;
 mod codec;
 mod gui;
 mod html;
@@ -14,7 +15,7 @@ mod scrape;
 mod skip;
 mod urls;
 
-use capture::{Progress, Settings, Shared};
+use capture::{say, Progress, Settings, Shared};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use urls::Scope;
@@ -42,6 +43,10 @@ const HELP: &str = "The Grand Archiver
   --links              links that lead out of the archive keep working
   --skip KINDS         leave out files, as in images,fonts: images, video, audio, fonts, styles, text
                        (text is JSON, XML, plain text and subtitles; the page's own words always stay)
+  --game               only the game on the page: no layout, text, pictures or styles around it
+  --keep TEXT          keep files with this in their address, whatever --skip or --game say; with --game also buttons of the
+                       page by their name, as in --keep fullscreen; can be given more than once
+  --drop TEXT          leave out files with this in their address; can be given more than once
   --compress LEVEL     normal (default); smaller or smallest: about a third less for code, styles and WebAssembly, but
                        slower to make and, the first time, to open
   --base64             write the files inside as text; larger by a third, but survives being pasted or edited
@@ -54,8 +59,22 @@ pub fn archive(mut set: Settings, progress: &Shared) -> Result<String, String> {
     if set.browser.is_empty() { set.browser = browser::find_all().first().cloned().ok_or_else(|| "No Chrome, Chromium, Edge or Brave was found. Install one, or name it with --browser.".to_string())?; }
     if set.out.is_empty() { set.out = bundle::file_name(&set.url); }
     progress.lock().state = "running".to_string();
-    let cap = capture::run(&set, progress)?;
+    if set.game { set.scope = Scope::Page; set.snapshot = false; }
+    let mut cap = capture::run(&set, progress)?;
     let missed = cap.missed.len();
+    let mut rows = choose::plan(&cap, &set);
+    if set.pick {
+        let (list, small) = choose::list(&cap, &rows);
+        { let mut g = progress.lock(); g.list = list; g.small = small; g.chosen = None; g.state = "choosing".to_string(); }
+        say(progress, "Choose what to keep");
+        let chosen = loop {
+            { let mut g = progress.lock(); if g.cancel { return Err("cancelled".to_string()); } if let Some(c) = g.chosen.take() { g.list = json::J::Null; g.small = Vec::new(); break c; } }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let chosen: std::collections::HashSet<usize> = chosen.into_iter().collect();
+        for (i, r) in rows.iter_mut().enumerate() { r.on = r.fixed || chosen.contains(&i); }
+    }
+    choose::apply(&mut cap, &rows);
     progress.lock().state = "packing".to_string();
     let size = bundle::write(cap, &set, progress, &set.out)?;
     let mut g = progress.lock();
@@ -89,6 +108,9 @@ fn command(args: &[String]) -> Result<(), String> {
             }
             "--compress" => { set.compress = level(&value(i)?)?; i += 1; }
             "--base64" => set.base64 = true,
+            "--game" => set.game = true,
+            "--keep" => { set.keep.push(value(i)?); i += 1; }
+            "--drop" => { set.drop.push(value(i)?); i += 1; }
             "--exclude" => { set.exclude.push(value(i)?); i += 1; }
             "--keep-profile" => set.keep_profile = true,
             "--manual" => set.manual = true,
@@ -102,6 +124,7 @@ fn command(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    if set.game && set.snapshot { return Err("--game needs the scripts that --snapshot leaves out".to_string()); }
     if list.is_empty() { return Err("no address given".to_string()); }
     if list.len() == 1 { set.url = list[0].clone(); return one(set); }
     // Several, one after the other. One that fails doesn't stop the rest.

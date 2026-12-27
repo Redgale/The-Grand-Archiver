@@ -202,6 +202,8 @@ function GA_archive(index, blobs) {
 function GA_install(A, me) {
   'use strict';
   const G = globalThis, W = me.kind == 'window', nothing = () => {};
+  // Pages have been seen to use these names for things of their own.
+  const {Event, ProgressEvent, MessageEvent, HashChangeEvent, ErrorEvent, CloseEvent, EventTarget, MessageChannel, DOMException, Blob, Map, Set, Promise, URLSearchParams, FormData, MutationObserver, TextDecoder, TextEncoder} = G;
   if (G.__ga_me) { G.__ga_me.url = me.url; return; }
   const def = (o, k, v) => { try { Object.defineProperty(o, k, {value: v, writable: true, configurable: true, enumerable: false}); } catch {} };
   const acc = (o, k, get, set) => { try { Object.defineProperty(o, k, {get, set, configurable: true, enumerable: true}); } catch {} };
@@ -654,6 +656,45 @@ async function GA_unpack(index, blobs, read, show, bar) {
   let at = 0; ids.forEach((id, i) => { blobs[id] = all.slice(at, at += sizes[i]); });
 }
 
+// Shows the game and what was kept beside it, and nothing else of the page. The page's own code still runs underneath.
+function GA_only(A, w, base) {
+  const O = A.index.only, d = w.document, later = w.setTimeout.bind(w), start = Date.now(), deep = s => s.split(' >>> ').reduce((r, x) => { try { return r && (r.nodeType == 1 ? r.shadowRoot : r)?.querySelector(x); } catch { return null; } }, d);
+  const bare = u => u.split(/[?#]/)[0], look = (ways, src) => { if (src) { const l = [...d.querySelectorAll('iframe')]; const f = l.find(e => e.src == src) || l.find(e => e.src && bare(e.src) == bare(src)); if (f) return f; } for (const x of ways) { const e = deep(x); if (e) return e; } return null; };
+  const still = 'position:static!important;transform:none!important;translate:none!important;scale:none!important;rotate:none!important;filter:none!important;backdrop-filter:none!important;perspective:none!important;contain:none!important;container-type:normal!important;content-visibility:visible!important;will-change:auto!important;clip-path:none!important;mask:none!important;opacity:1!important;animation:none!important;transition:none!important;overflow:visible!important;margin:0!important;padding:0!important;border:0!important;width:auto!important;height:auto!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;background:none!important;box-shadow:none!important';
+  const seen = 'visibility:visible!important;opacity:1!important;margin:0!important;transform:none!important;translate:none!important;';
+  const rules = `[ga-k=a]{display:block!important;visibility:hidden!important;${still}}html[ga-k=a]{background:${O.picks[0]?.back || '#101114'}!important;overflow:auto!important}[ga-k=a]>:not([ga-k]),:host([ga-k=a])>:not([ga-k]){display:none!important}[ga-k=a]::before,[ga-k=a]::after{content:none!important}[ga-k=g]{${seen}position:absolute!important;z-index:1!important;max-width:none!important;max-height:none!important;min-width:0!important;min-height:0!important}iframe[ga-k=g]{border:0!important;display:block!important}[ga-k=p]{${seen}position:absolute!important;z-index:2147483000!important;right:auto!important;bottom:auto!important;box-sizing:border-box!important;pointer-events:auto!important;max-width:100vw!important}`;
+  const page = new w.CSSStyleSheet, hide = new w.CSSStyleSheet, place = new w.CSSStyleSheet; page.replaceSync(A.css(O.css || '', base)); hide.replaceSync(rules);
+  const wear = (root, list) => { const have = [...root.adoptedStyleSheets], rest = have.filter(s => s !== page && s !== hide && s !== place), want = [...rest, ...list]; if (want.length != have.length || want.some((s, i) => s !== have[i])) root.adoptedStyleSheets = want; };
+  let marked = new Map, roots = new Set([d]), said = '', pressed = false;
+  const tick = () => {
+    const game = look(O.ways, O.src), waited = Date.now() - start;
+    if (!game) {
+      // It may only come after a press of play.
+      if (waited > 2500 && !pressed) { const b = [...d.querySelectorAll('button,[role=button],#play,.play,[class*=play i]')].find(e => !e.closest('a') && /^\W*(play|start|run game|launch|tap to|click to|continue)/i.test((e.innerText || e.ariaLabel || '').trim())); if (b) { pressed = true; b.click(); } }
+      if (waited > 6000) { for (const r of roots) wear(r, [page]); for (const e of marked.keys()) e.removeAttribute('ga-k'); marked = new Map; }
+      else { d.documentElement?.setAttribute('ga-k', 'a'); wear(d, [page, hide]); }
+      return;
+    }
+    const want = new Map, chain = e => { for (let p = e.parentNode; p; p = p.parentNode || p.host) { if (p.nodeType == 11 && p.host) { roots.add(p); } else if (p.nodeType == 1 && !want.has(p)) want.set(p, 'a'); } };
+    const picks = O.picks.map(p => ({p, e: look(p.ways)})).filter(x => x.e && x.e !== game && !game.contains(x.e) && !x.e.contains(game));
+    chain(game); for (const x of picks) chain(x.e); want.set(game, 'g'); for (const x of picks) want.set(x.e, 'p');
+    for (const e of marked.keys()) if (!want.has(e)) { e.removeAttribute('ga-k'); e.removeAttribute('ga-n'); }
+    for (const [e, k] of want) if (e.getAttribute('ga-k') != k) e.setAttribute('ga-k', k);
+    picks.forEach((x, i) => { if (x.e.getAttribute('ga-n') != i) x.e.setAttribute('ga-n', i); }); marked = want;
+    for (const r of roots) wear(r, [page, hide, place]);
+    // The game on top, the rest in rows below it. Whatever is outside of an element that fills the screen doesn't count.
+    const full = d.fullscreenElement, W = w.innerWidth, H = w.innerHeight, shown = picks.map((x, n) => ({...x, n})).filter(x => !full || full.contains(x.e)), rows = []; let row = null;
+    for (const x of shown) { const a = Math.min(x.p.w, W), b = x.p.h; if (!row || row.w + a + 10 > W) rows.push(row = {w: 10, h: 0, l: []}); row.l.push([x, row.w, a]); row.w += a + 10; row.h = Math.max(row.h, b); }
+    const strip = rows.reduce((n, r) => n + r.h + 10, rows.length ? 10 : 0), high = O.frame ? (strip > H * .4 ? Math.round(H * .85) : H - strip) : O.h, wide = O.frame ? W : O.w;
+    let css = `[ga-k=g]{left:${Math.max(0, (W - wide) >> 1)}px!important;top:${O.frame ? 0 : Math.max(0, (H - strip - high) >> 1)}px!important;width:${wide}px!important;height:${high}px!important}`, y = Math.max(high, H - strip) + 10;
+    for (const r of rows) { const x0 = (W - r.w) >> 1; for (const [x, left, a] of r.l) css += `[ga-n="${x.n}"]{left:${Math.max(0, x0) + left}px!important;top:${y + ((r.h - x.p.h) >> 1)}px!important;width:${a}px!important;${x.p.solid ? 'height' : 'min-height'}:${x.p.h}px!important${x.p.hidden ? ';display:block!important' : ''}}`; y += r.h + 10; }
+    if (css != said) { said = css; place.replaceSync(css); }
+  };
+  let soon = false; const ask = () => { if (!soon) { soon = true; later(() => { soon = false; tick(); }, 30); } };
+  new w.MutationObserver(ask).observe(d, {childList: true, subtree: true}); w.addEventListener('resize', ask); d.addEventListener('fullscreenchange', ask);
+  const keep = () => { tick(); later(keep, 500); }; keep();
+}
+
 async function GA_boot() {
   const $ = id => document.getElementById(id), show = $('ga-say'), bar = document.querySelector('#ga-bar i');
   try {
@@ -711,6 +752,7 @@ async function GA_boot() {
       const head = `<base href="${attr(at)}">` + (Object.keys(table).length ? '<script type="importmap">' + JSON.stringify({imports: table}).replace(/</g, '\\u003c') + '<\/script>' : '');
       // Right after <head>, or where one would begin.
       const m = /<head(?:\s[^>]*)?>/i.exec(body) || /<html(?:\s[^>]*)?>/i.exec(body) || /^\s*(?:<!--[^]*?-->\s*)*<!doctype[^>]*>/i.exec(body), i = m ? m.index + m[0].length : 0;
+      if (index.only && w === globalThis) GA_only(A, w, at);
       N.write.call(d, body.slice(0, i) + head + body.slice(i));
       N.docClose.call(d);
       return e;

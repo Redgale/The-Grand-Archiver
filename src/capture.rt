@@ -25,6 +25,10 @@ pub struct Settings {
     pub live: bool,         // let the archive use the network for what it doesn't have
     pub keep_links: bool,   // links that lead out of the archive still work
     pub skip: Vec<String>,  // kinds of files to leave out, of skip::KINDS
+    pub game: bool,         // only the page's game, without the page around it
+    pub pick: bool,         // let the user choose from the list of files before packing
+    pub keep: Vec<String>,  // files with any of these in their address stay, whatever their kind
+    pub drop: Vec<String>,  // and these go
     pub exclude: Vec<String>, // links with any of these in them aren't followed
     pub keep_profile: bool, // use one browser profile each time, so that sign-ins last
     pub compress: u8,       // 0: deflate, 1: Vellum's fast level, 2: its best
@@ -36,7 +40,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(url: &str) -> Settings {
         Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, snapshot: false, minify: true,
-            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, pick: false, keep: Vec::new(), drop: Vec::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
     }
 }
 
@@ -53,10 +57,13 @@ pub struct Progress {
     pub out: String,
     pub size: u64,
     pub missed: usize,
+    pub list: J,            // what can be chosen from, while the state is choosing
+    pub small: Vec<String>, // pictures for that list
+    pub chosen: Option<Vec<usize>>,
 }
 
 impl Progress {
-    pub fn new() -> Progress { Progress { state: "idle".to_string(), log: Vec::new(), pages: 0, queued: 0, files: 0, bytes: 0, finish: false, cancel: false, out: String::new(), size: 0, missed: 0 } }
+    pub fn new() -> Progress { Progress { state: "idle".to_string(), log: Vec::new(), pages: 0, queued: 0, files: 0, bytes: 0, finish: false, cancel: false, out: String::new(), size: 0, missed: 0, list: J::Null, small: Vec::new(), chosen: None } }
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -77,13 +84,22 @@ pub struct Res {
 pub struct Page { pub url: String, pub title: String }
 
 #[derive(Drop)]
-pub struct Capture { pub res: Vec<Res>, pub pages: Vec<Page>, pub isolated: bool, pub agent: String, pub missed: Vec<String> }
+pub struct Capture { pub res: Vec<Res>, pub pages: Vec<Page>, pub isolated: bool, pub agent: String, pub missed: Vec<String>,
+    pub game: J,                        // what game.js found out about the page's game
+    pub outside: HashMap<String, bool>, // files that aren't the game's, and whether the page itself asked for them
+    pub off: Vec<bool>,                 // for each of `res`: leave it out
+    pub only: J,                        // what the archive shows of the page, if not all
+}
 
 #[derive(Clone, Drop)]
 struct Flight { res: Res, session: String, started: Instant, answered: bool }
 
 /// Advertising and counting never stop on many sites, so nothing waits for them.
 fn noise(url: &str, kind: &str) -> bool { kind == "Ping" || kind == "Preflight" || crate::bundle::tracks(url) }
+
+/// Runs in every frame, and notices whether the page around it talks to it.
+const TOLD: &str = "globalThis.GA_TOLD=0;if(parent!==self)addEventListener('message',e=>{if(e.source===top)GA_TOLD++},true)";
+const GAME: &str = include_str!("game.js");
 
 const SHORT: Duration = Duration::from_secs(15);
 
@@ -123,7 +139,7 @@ return(document.doctype?'<!DOCTYPE '+document.doctype.name+(document.doctype.pub
 /// Clicks the middle of the largest game, player or start button, but never a link.
 const PLAY_AT: &str = r#"(()=>{const seen=e=>{const r=e.getBoundingClientRect(),v=getComputedStyle(e).visibility!='hidden';return v&&r.width>30&&r.height>15&&r.bottom>0&&r.top<innerHeight?r:null};let best=null,size=0;
 for(const e of document.querySelectorAll('canvas,iframe,video')){const r=seen(e);if(r&&r.width*r.height>size&&r.width*r.height>40000){size=r.width*r.height;best=r}}
-for(const e of document.querySelectorAll('button,[role=button],#play,.play,[class*=play i]')){if(e.closest('a'))continue;const r=seen(e);if(r&&/^\W*(play|start|tap to|click to|continue)/i.test((e.innerText||e.ariaLabel||'').trim())){best=r;break}}
+for(const e of document.querySelectorAll('button,[role=button],#play,.play,[class*=play i]')){if(e.closest('a'))continue;const r=seen(e);if(r&&/^\W*(play|start|run game|launch|tap to|click to|continue)/i.test((e.innerText||e.ariaLabel||'').trim())){best=r;break}}
 if(!best)return'';const x=Math.min(innerWidth-5,Math.max(5,best.left+best.width/2)),y=Math.min(innerHeight-5,Math.max(5,best.top+best.height/2));const t=document.elementFromPoint(x,y);if(t&&t.closest('a[href]'))return'';return x+','+y})()"#;
 
 #[derive(Drop)]
@@ -143,6 +159,9 @@ struct Worker {
     frame: String,
     loaded: bool,
     quiet: Instant,
+    asked: HashMap<String, HashSet<String>>, // the frames that asked for each address; ? if that isn't known
+    above: HashMap<String, String>,          // the frame around each frame
+    homes: HashMap<String, String>,          // the frame that a session is about
     visited: Vec<String>,     // documents that the main frame showed
 }
 
@@ -166,9 +185,9 @@ pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     let agent = version.get("userAgent").str().replace("HeadlessChrome", "Chrome");
     let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
     let mut w = Worker {
-        b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new() },
+        b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new(), game: J::Null, outside: HashMap::new(), off: Vec::new(), only: J::Null },
         index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), session: String::new(), sessions: Vec::new(),
-        frame: String::new(), loaded: false, quiet: Instant::now(), visited: Vec::new(),
+        frame: String::new(), loaded: false, quiet: Instant::now(), asked: HashMap::new(), above: HashMap::new(), homes: HashMap::new(), visited: Vec::new(),
     };
     let result = w.crawl(&start);
     w.b.stop();
@@ -238,7 +257,10 @@ impl Worker {
         let agent = self.cap.agent.clone();
         self.b.post(session, "Network.setUserAgentOverride", json::obj(vec![("userAgent", json::s(&agent))]))?;
         self.b.post(session, "Target.setAutoAttach", json::obj(vec![("autoAttach", J::Bool(true)), ("waitForDebuggerOnStart", J::Bool(true)), ("flatten", J::Bool(true))]))?;
-        if kind == "page" || kind == "iframe" { self.b.post(session, "Page.enable", none())?; }
+        if kind == "page" || kind == "iframe" {
+            self.b.post(session, "Page.enable", none())?;
+            if self.set.game { self.b.post(session, "Page.addScriptToEvaluateOnNewDocument", json::obj(vec![("source", json::s(TOLD)), ("worldName", json::s("ga"))]))?; }
+        }
         self.b.post(session, "Runtime.runIfWaitingForDebugger", none())?;
         Ok(())
     }
@@ -251,6 +273,8 @@ impl Worker {
             "Target.attachedToTarget" => {
                 let s = p.get("sessionId").str().to_string();
                 let kind = p.at("targetInfo.type").str().to_string();
+                let home = if kind == "iframe" { p.at("targetInfo.targetId").str().to_string() } else { self.homes.get(&e.session).cloned().unwrap_or("?".to_string()) };
+                self.homes.insert(s.clone(), home);
                 self.enter(&s, &kind)?;
             }
             "Target.detachedFromTarget" => {
@@ -258,6 +282,7 @@ impl Worker {
                 self.sessions.retain(|x| x.0 != s);
                 self.flights.retain(|_, f| f.session != s);
             }
+            "Page.frameAttached" => { self.above.insert(p.get("frameId").str().to_string(), p.get("parentFrameId").str().to_string()); }
             "Page.loadEventFired" => if e.session == self.session { self.loaded = true; },
             "Page.frameNavigated" => if e.session == self.session && p.at("frame.parentId").is_null() {
                 let u = p.at("frame.url").str().to_string();
@@ -277,6 +302,9 @@ impl Worker {
                 }
                 if !url.starts_with("http") { return Ok(()); }
                 let kind = p.get("type").str().to_string();
+                let mut who = p.get("frameId").str().to_string();
+                if who.is_empty() { who = self.homes.get(&e.session).cloned().unwrap_or("?".to_string()); }
+                self.asked.entry(url.clone()).or_insert(HashSet::new()).insert(who);
                 if !noise(&url, &kind) { self.quiet = Instant::now(); }
                 let res = Res { url, method: r.get("method").str().to_string(), post: r.get("postData").str().to_string(), kind, status: 0, mime: String::new(), headers: Vec::new(), redirect: String::new(), body: Vec::new() };
                 self.flights.insert(id, Flight { res, session: e.session.clone(), started: Instant::now(), answered: false });
@@ -376,6 +404,7 @@ impl Worker {
         self.sessions.clear();
         self.flights.clear();
         self.visited.clear();
+        self.asked.clear(); self.above.clear(); self.homes.clear();
         self.loaded = false;
         let result = self.record(url);
         let _ = self.b.call("", "Target.closeTarget", json::obj(vec![("targetId", json::s(&target))]), SHORT);
@@ -410,6 +439,8 @@ impl Worker {
             if self.set.play && !self.set.snapshot && self.set.scope == Scope::Page { self.play(most / 2)?; }
         }
         if self.cancelled() { return Err("cancelled".to_string()); }
+        if self.set.game { self.survey(&s)?; }
+        let near = !self.cap.game.is_null() && !self.set.pick;
         let mut links: Vec<String> = Vec::new();
         let mut title = String::new();
         let mut here = url.to_string();
@@ -419,8 +450,13 @@ impl Worker {
             if kind != "page" && kind != "iframe" { continue; }
             let text = match self.evaluate(id, HARVEST, SHORT) { Ok(v) => v, Err(_) => continue };
             let h = match json::parse(text.str().as_bytes()) { Ok(h) => h, Err(_) => continue };
-            for u in h.get("assets").arr() { wanted.push(u.str().to_string()); }
-            for l in html::css_links(h.get("css").str()) { if let Some(u) = urls::join(h.get("url").str(), &l) { wanted.push(u); } }
+            let mut found: Vec<String> = Vec::new();
+            for u in h.get("assets").arr() { found.push(u.str().to_string()); }
+            for l in html::css_links(h.get("css").str()) { if let Some(u) = urls::join(h.get("url").str(), &l) { found.push(u); } }
+            // Of the page around a game, what it loaded is enough.
+            let far = !self.cap.game.is_null() && self.cap.outside.contains_key(urls::strip_hash(h.get("url").str()));
+            if far { for u in &found { self.mark(u); } }
+            if !(near && far) { wanted.append(&mut found); }
             if h.get("isolated").bool() { self.cap.isolated = true; }
             if *id == s {
                 title = h.get("title").str().to_string();
@@ -444,6 +480,99 @@ impl Worker {
         }
         Ok(links)
     }
+
+    /// Evaluates something in a world beside the page's own, where the page's scripts don't notice it.
+    fn beside(&mut self, world: &J, code: &str, value: bool) -> Result<J, String> {
+        let s = self.session.clone();
+        let r = self.b.call(&s, "Runtime.evaluate", json::obj(vec![("expression", json::s(code)), ("contextId", world.clone()), ("returnByValue", J::Bool(value))]), Duration::from_secs(60))?;
+        if !r.get("exceptionDetails").is_null() { return Err(r.at("exceptionDetails.exception.description").str().to_string()); }
+        Ok(r.get("result").clone())
+    }
+
+    /// Finds the page's game, and which files belong to it.
+    fn survey(&mut self, s: &str) -> Result<(), String> {
+        let frame = self.frame.clone();
+        let world = self.b.call(s, "Page.createIsolatedWorld", json::obj(vec![("frameId", json::s(&frame)), ("worldName", json::s("ga"))]), SHORT)?.get("executionContextId").clone();
+        self.beside(&world, GAME, true)?;
+        let mut report = J::Null;
+        for _ in 0..4 {
+            report = json::parse(self.beside(&world, "JSON.stringify(GA_GAME.report())", true)?.get("value").str().as_bytes())?;
+            if !report.get("kind").str().is_empty() { break; }
+            let begin = Instant::now();
+            while begin.elapsed().as_millis() < 2000 && !self.finished() { self.turn(Duration::from_millis(50))?; }
+        }
+        let kind = report.get("kind").str().to_string();
+        if kind.is_empty() { say(&self.progress, "Found no game on this page, so all of it is kept"); return Ok(()); }
+        if kind == "whole" { say(&self.progress, "The page is nothing but the game, so all of it is kept"); return Ok(()); }
+        if !report.get("need").arr().is_empty() {
+            let mut texts: Vec<(String, J)> = Vec::new();
+            for u in report.get("need").arr() { for r in &self.cap.res { if r.url == u.str() { texts.push((r.url.clone(), json::s(&String::from_utf8_lossy(&r.body)))); break; } } }
+            report = json::parse(self.beside(&world, &format!("JSON.stringify(GA_GAME.report({}))", J::Obj(texts).text()), true)?.get("value").str().as_bytes())?;
+        }
+        let mut home = String::new();
+        if report.get("frame").bool() {
+            let node = self.beside(&world, "GA_GAME.find()", false)?;
+            home = self.b.call(s, "DOM.describeNode", json::obj(vec![("objectId", node.get("objectId").clone())]), SHORT)?.at("node.frameId").str().to_string();
+            if home.is_empty() { return Err("the game's frame went away".to_string()); }
+        }
+        // A game may wait for an answer from the page, or reach into it if both are of one site. Then the page's code has to stay.
+        let mut talks = home.is_empty() || report.get("near").bool();
+        if !talks {
+            let mut frames: Vec<String> = vec![home.clone()];
+            for (f, _) in &self.above { if *f != home && self.within(f, &home) { frames.push(f.clone()); } }
+            for f in &frames { if self.told(s, f) { talks = true; break; } }
+        }
+        if let J::Obj(items) = &mut report { items.push(("talks".to_string(), J::Bool(talks))); }
+        let here = self.visited.last().cloned().unwrap_or(self.set.url.clone());
+        let refs: HashSet<String> = report.get("refs").arr().iter().map(|u| u.str().to_string()).collect();
+        let own: HashSet<String> = report.get("assets").arr().iter().map(|u| u.str().to_string()).collect();
+        let kinds: HashMap<String, String> = self.cap.res.iter().map(|r| (r.url.clone(), skip::kind(r).to_string())).collect();
+        for (url, by) in &self.asked {
+            if by.contains("?") || by.iter().any(|f| self.within(f, &home)) { continue; }
+            // Hidden frames of the site itself are part of its code. Those of other sites are mostly adverts.
+            let page = by.contains(&frame) || match (urls::parse(&here), urls::parse(url)) { (Some(a), Some(b)) => urls::in_scope(Scope::Site, &a, &b), _ => false };
+            if home.is_empty() && page {
+                // The page's script loads the game's files as well, so only what the rest of the page shows is known to be none.
+                let k = kinds.get(url).cloned().unwrap_or_default();
+                if own.contains(url) || !(k == "styles" || (refs.contains(url) && (k == "images" || k == "video"))) { continue; }
+            }
+            self.cap.outside.insert(url.clone(), page);
+        }
+        for p in &self.visited { self.cap.outside.insert(urls::strip_hash(p).to_string(), true); }
+        if talks && !home.is_empty() { say(&self.progress, "The page and the game talk to each other, so the page's code stays, out of sight"); }
+        say(&self.progress, &format!("Found the game{}", if home.is_empty() { ", which is part of the page".to_string() } else { format!(": {}", report.get("src").str().split('?').next().unwrap_or("")) }));
+        self.cap.game = report;
+        if !self.set.pick {
+            let far = &self.cap.outside;
+            self.whole.retain(|u| !far.contains_key(u));
+            self.flights.retain(|_, f| !far.contains_key(&f.res.url));
+        }
+        Ok(())
+    }
+
+    /// Whether the page sent something to a frame. Frames that are gone by now say no.
+    fn told(&mut self, page: &str, frame: &str) -> bool {
+        // The frame's own session, or that of the closest frame around it which has one.
+        let mut f = frame.to_string();
+        let mut session = page.to_string();
+        for _ in 0..30 {
+            let mut found = false;
+            for (k, h) in &self.homes { if *h == f && self.sessions.iter().any(|x| x.0 == *k && x.1 == "iframe") { session = k.clone(); found = true; } }
+            if found { break; }
+            f = match self.above.get(&f) { Some(x) => x.clone(), None => break };
+        }
+        let world = match self.b.call(&session, "Page.createIsolatedWorld", json::obj(vec![("frameId", json::s(frame)), ("worldName", json::s("ga"))]), SHORT) { Ok(w) => w.get("executionContextId").clone(), Err(_) => return false };
+        match self.b.call(&session, "Runtime.evaluate", json::obj(vec![("expression", json::s("String(globalThis.GA_TOLD)")), ("contextId", world), ("returnByValue", J::Bool(true))]), SHORT) { Ok(r) => r.at("result.value").str() != "0", Err(_) => false }
+    }
+
+    fn within(&self, frame: &str, home: &str) -> bool {
+        let mut f = frame.to_string();
+        for _ in 0..30 { if !home.is_empty() && f == home { return true; } f = match self.above.get(&f) { Some(x) => x.clone(), None => return false }; }
+        false
+    }
+
+    /// Something that only the page around the game names.
+    fn mark(&mut self, url: &str) { let u = urls::strip_hash(url).to_string(); if !self.asked.contains_key(&u) { self.cap.outside.entry(u).or_insert(true); } }
 
     fn play(&mut self, most: Duration) -> Result<(), String> {
         let s = self.session.clone();
@@ -488,6 +617,17 @@ impl Worker {
             let from = sheet;
             while sheet < self.cap.res.len() {
                 let r = &self.cap.res[sheet];
+                if self.cap.outside.contains_key(&r.url) {
+                    if self.set.pick {
+                        let mut found: Vec<String> = Vec::new();
+                        if r.mime == "text/css" || r.kind == "Stylesheet" { for l in html::css_links(&String::from_utf8_lossy(&r.body)) { if let Some(u) = urls::join(&r.url, &l) { found.push(u); } } }
+                        else if r.kind == "Document" && r.status < 400 { found = scrape::document(&String::from_utf8_lossy(&r.body), &r.url); }
+                        for u in &found { self.mark(u); }
+                        wanted.append(&mut found);
+                    }
+                    sheet += 1;
+                    continue;
+                }
                 if r.mime == "text/css" || r.kind == "Stylesheet" {
                     let text = String::from_utf8_lossy(&r.body).to_string();
                     for l in html::css_links(&text) { if let Some(u) = urls::join(&r.url, &l) { wanted.push(u); } }
@@ -499,7 +639,7 @@ impl Worker {
                 let mut have: HashMap<String, Vec<String>> = HashMap::new();
                 for r in &self.cap.res { if r.method == "GET" && r.status < 400 { let path = r.url.split('?').next().unwrap_or(""); have.entry(path.rsplit('/').next().unwrap_or("").to_string()).or_insert(Vec::new()).push(r.url.clone()); } }
                 for r in &self.cap.res[from..] {
-                    if r.status >= 400 || crate::bundle::tracks(&r.url) || !(r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("json") || r.url.contains(".json") || r.kind == "Document") { continue; }
+                    if self.cap.outside.contains_key(&r.url) || r.status >= 400 || crate::bundle::tracks(&r.url) || !(r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("json") || r.url.contains(".json") || r.kind == "Document") { continue; }
                     maybe.append(&mut scrape::siblings(&r.body, &r.url, &have));
                     maybe.append(&mut scrape::sounds(&r.body, &have));
                 }
@@ -510,12 +650,12 @@ impl Worker {
                 if self.index.contains(&key("GET", &u, "")) || !self.tried.insert(u.clone()) { continue; }
                 // No need to download what gets left out anyway, except for images, whose size is needed.
                 let kind = skip::by_name(&u);
-                if kind != "images" && self.set.skip.iter().any(|k| k == kind) { self.keep(Res { url: u, method: "GET".to_string(), post: String::new(), kind: "Other".to_string(), status: 200, mime: String::new(), headers: Vec::new(), redirect: String::new(), body: Vec::new() }); continue; }
+                if kind != "images" && self.passes(kind, &u) { self.keep(Res { url: u, method: "GET".to_string(), post: String::new(), kind: "Other".to_string(), status: 200, mime: String::new(), headers: Vec::new(), redirect: String::new(), body: Vec::new() }); continue; }
                 list.push(u);
             }
             for u in maybe.drain(..) {
                 let kind = skip::by_name(&u);
-                if self.set.skip.iter().any(|k| k == kind) { continue; }
+                if self.passes(kind, &u) { continue; }
                 if room > 0 && !self.index.contains(&key("GET", &u, "")) && self.tried.insert(u.clone()) { self.guessed.insert(u.clone()); list.push(u); room -= 1; }
             }
             if list.is_empty() { return Ok(()); }
@@ -527,6 +667,9 @@ impl Worker {
         }
         Ok(())
     }
+
+    /// Whether a file that wasn't loaded yet doesn't have to be. Whoever chooses from the list wants to see it there.
+    fn passes(&self, kind: &str, url: &str) -> bool { !self.set.pick && self.set.skip.iter().any(|k| k == kind) && !self.set.keep.iter().any(|k| url.to_lowercase().contains(k.to_lowercase().as_str())) }
 
     fn fetch(&mut self, group: &[String]) -> Result<(), String> {
         let s = self.session.clone();

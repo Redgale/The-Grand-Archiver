@@ -45,6 +45,9 @@ pub fn tracks(url: &str) -> bool {
     (host.starts_with("www.google.") || host == "poki.com") && (u.path.starts_with("/pagead/") || u.path.starts_with("/rmkt/") || u.path.starts_with("/rmt/") || u.path.starts_with("/ads/") || u.path.starts_with("/ccm/"))
 }
 
+/// Whether something that was loaded goes into the archive at all.
+pub fn belongs(r: &Res) -> bool { r.kind == "Document" || (is_js(r) && !r.url.contains("viewthroughconversion")) || !tracks(&r.url) }
+
 #[derive(Drop)]
 struct Blob { raw: Vec<u8>, packed: Vec<u8>, deflated: bool }
 
@@ -138,20 +141,23 @@ fn squeeze(blobs: &Vec<Blob>, kinds: &Vec<Kind>, level: Level, progress: &Shared
 }
 
 pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Result<u64, String> {
-    let Capture { res, pages, isolated, agent, missed: _ } = cap;
+    let Capture { res, pages, isolated, agent, missed: _, game, outside: _, off, only } = cap;
     let mut files: Vec<Vec<u8>> = Vec::new();
     let mut known: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut kinds: Vec<Kind> = Vec::new();
     let mut entries: Vec<J> = Vec::new();
     let mut left = 0;
-    for mut r in res {
-        if r.kind != "Document" && !(is_js(&r) && !r.url.contains("viewthroughconversion")) && tracks(&r.url) { continue; }
-        let what = skip::kind(&r);
-        if r.redirect.is_empty() && set.skip.iter().any(|k| k == what) {
+    let mut sorts: Vec<String> = Vec::new();
+    for (n, mut r) in res.into_iter().enumerate() {
+        if !belongs(&r) { continue; }
+        if r.redirect.is_empty() && off.get(n).copied().unwrap_or(false) {
+            let what = crate::choose::label(&r);
             left += 1;
+            if !sorts.contains(&what) { sorts.push(what.clone()); }
             // An archive that may use the internet gets these from there.
-            if set.live { continue; }
-            skip::replace(&mut r, what);
+            if set.live && game.is_null() { continue; }
+            // A page waits for its style sheets, so around a game these are there but empty.
+            if what == "styles" && !game.is_null() { r.body = Vec::new(); } else { skip::replace(&mut r, &what); }
         }
         let mut item = vec![("u", json::s(&r.url))];
         if r.method != "GET" { item.push(("m", json::s(&r.method))); }
@@ -188,19 +194,19 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
         item.push(("b", json::n(at)));
         entries.push(json::obj(item));
     }
-    if left > 0 { say(progress, &format!("Left out {} files ({})", left, set.skip.join(", "))); }
+    if left > 0 { say(progress, &format!("Left out {} files ({})", left, sorts.join(", "))); }
     say(progress, &format!("Packing {} files", files.len()));
     let mut list: Vec<(String, String)> = Vec::new();
     for p in &pages { list.push((p.url.clone(), p.title.clone())); }
-    emit(Contents { files, kinds, entries, pages: list, isolated, agent }, set, progress, path)
+    emit(Contents { files, kinds, entries, pages: list, isolated, agent, only }, set, progress, path)
 }
 
 /// All that goes into an archive. `kinds` tells what each file is; `entries` are the addresses, as the index has them.
 #[derive(Drop)]
-struct Contents { files: Vec<Vec<u8>>, kinds: Vec<Kind>, entries: Vec<J>, pages: Vec<(String, String)>, isolated: bool, agent: String }
+struct Contents { files: Vec<Vec<u8>>, kinds: Vec<Kind>, entries: Vec<J>, pages: Vec<(String, String)>, isolated: bool, agent: String, only: J }
 
 fn emit(what: Contents, set: &Settings, progress: &Shared, path: &str) -> Result<u64, String> {
-    let Contents { files, kinds, entries, pages, isolated, agent } = what;
+    let Contents { files, kinds, entries, pages, isolated, agent, only } = what;
     let blobs = pack_all(files);
     let (order, packs) = if set.compress > 0 { squeeze(&blobs, &kinds, if set.compress > 1 { Level::Best } else { Level::Fast }, progress) } else { (Vec::new(), Vec::new()) };
     // The unpacker has to go along, which for a small archive can cost more than it saves.
@@ -219,7 +225,7 @@ fn emit(what: Contents, set: &Settings, progress: &Shared, path: &str) -> Result
     let title = if pages[0].1.is_empty() { pages[0].0.clone() } else { pages[0].1.clone() };
     let index = json::obj(vec![
         ("v", json::n(1)), ("id", json::s(&id)), ("pages", J::Arr(list)), ("isolated", J::Bool(isolated)), ("threads", json::s(&set.threads)),
-        ("live", J::Bool(set.live)), ("links", J::Bool(set.keep_links)), ("snapshot", J::Bool(set.snapshot)), ("agent", json::s(&agent)), ("sizes", J::Arr(sizes)), ("packed", J::Arr(order.iter().map(|i| json::n(*i)).collect())), ("packs", json::n(packs.len())), ("key", json::s(&key)), ("res", J::Arr(entries)),
+        ("live", J::Bool(set.live)), ("links", J::Bool(set.keep_links)), ("snapshot", J::Bool(set.snapshot)), ("agent", json::s(&agent)), ("only", only), ("sizes", J::Arr(sizes)), ("packed", J::Arr(order.iter().map(|i| json::n(*i)).collect())), ("packs", json::n(packs.len())), ("key", json::s(&key)), ("res", J::Arr(entries)),
     ]);
 
     // Written beside its place and then moved there, so that a failure never leaves half an archive.
@@ -328,7 +334,7 @@ fn load(path: &str, set: &mut Settings) -> Result<Contents, String> {
     }
     let mut pages = Vec::new(); for p in index.get("pages").arr() { pages.push((p.get("u").str().to_string(), p.get("t").str().to_string())); }
     if pages.is_empty() { return Err(bad()); }
-    Ok(Contents { files, kinds, entries, pages, isolated: index.get("isolated").bool(), agent: index.get("agent").str().to_string() })
+    Ok(Contents { files, kinds, entries, pages, isolated: index.get("isolated").bool(), agent: index.get("agent").str().to_string(), only: index.get("only").clone() })
 }
 
 /// Writes an archive anew, with other compression, or with this version of the app's code.

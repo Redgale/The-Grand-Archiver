@@ -15,8 +15,27 @@ From a terminal:
 
     grand-archiver https://example.com/docs/ --scope path --pages 200 -o docs.html
     grand-archiver https://poki.com/en/g/drive-mad
+    grand-archiver https://poki.com/en/g/drive-mad --game --keep fullscreen
     grand-archiver serve game.html
     grand-archiver --help
+
+### Only the game
+
+**Only the game** in the app, or `--game`, keeps the frame a game runs in and lets it fill the window. The page's layout, text, pictures, videos and styles don't show, and its files are left out. Drive Mad on Poki goes from 14.3 MB to 4.5 MB that way.
+
+- Many portals hold a conversation with their game, which won't start without it. The archiver notices, and then keeps the page's code, out of sight. Words that are written into that code or into the page's markup are then still in the file, though never shown.
+- If the page draws the game itself, without a frame, the box around the game comes along at its own size, with the score or buttons in it.
+- If no game is found, or the page is nothing but the game, everything is kept, and the log says so. Games made of plain page elements, without a frame or a canvas, aren't recognised.
+
+### Choosing the files
+
+Tick **Let me choose the files**, and once the site has loaded, the app lists everything that was found, with a tick, a preview, the kind and the size of each. The kinds at the top tick or untick all of theirs, shift and a click does a range, and the search narrows the list. What you chose to leave out starts unticked, so you can leave out all images and tick the two you want.
+
+Together with **Only the game**, the list also has the buttons of the page. Tick one, such as a full-screen button, and it shows below the game, looking and working as it did. Ticking a picture of the page does the same for whatever shows it.
+
+From a terminal, `--keep TEXT` keeps files with that in their address, or such buttons by their name, and `--drop TEXT` leaves files out.
+
+### Leaving out kinds of files
 
 To make a file smaller, leave kinds of files out, under **More options** in the app or with `--skip images,video,audio,fonts,styles,text`. Images are replaced by blank ones of the same size and sounds by silence, so that layouts and games hold together. `text` means JSON, XML, plain text and subtitles, which many games need; the words on the page always stay. Files written into the page or a style sheet itself (`data:` addresses, inline styles) stay too. With `--live`, what was left out is loaded from the internet.
 
@@ -87,6 +106,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
 
     cd tests && npm install
     node basic.mjs      # 49 checks, live page against archive
+    node game.mjs       # only the game, choosing files
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
     node skip.mjs       # leaving out kinds of files
@@ -107,6 +127,7 @@ These need a Chromium from Playwright. `modes.mjs` also tests Firefox if Playwri
 | `src/scrape.rt` | finds files that others name |
 | `src/js.rt`, `src/html.rt` | rewrite and minify |
 | `src/skip.rt` | leaves out kinds of files, with stand-ins |
+| `src/choose.rt`, `src/game.js` | the list of files, and finding a page's game |
 | `src/vellum.rt`, `src/vellum/` | the compressor, taken from its own repository by `tools/sync-vellum.py` |
 | `src/bundle.rt` | writes the archive |
 | `src/gui.rt`, `src/ui/` | the app's window |
