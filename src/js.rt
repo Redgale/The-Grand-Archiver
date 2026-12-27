@@ -64,6 +64,15 @@ struct Lexer<'a> {
     keyed: usize,         // where the last of these ended
 }
 
+/// Rewrites a script and drops its spare space, if it has much of it. One that is compact already keeps the rest as well:
+/// that saves next to nothing, and scripts that check their own text can then be shown it as it was.
+pub fn compact(source: &str, base: &str, minify: bool) -> Out {
+    let whole = rewrite(source, base, false);
+    if !minify { return whole; }
+    let small = rewrite(source, base, true);
+    if small.code.len() * 100 < whole.code.len() * 97 { small } else { whole }
+}
+
 pub fn rewrite(source: &str, base: &str, minify: bool) -> Out {
     let mut lx = Lexer {
         s: source.as_bytes(), i: 0, out: Vec::with_capacity(source.len() + source.len() / 16), done: 0,

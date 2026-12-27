@@ -165,7 +165,7 @@ pub fn process(h: &str, url: &str, minify: bool, scripts: bool) -> String {
         let text = &h[end..close];
         if name == "script" {
             let kind = attr(&attrs, "type").unwrap_or("").to_ascii_lowercase();
-            if kind.trim().is_empty() || kind.trim() == "module" || is_script(kind.trim()) { out.push_str(&js::rewrite(text, &base, minify).code); }
+            if kind.trim().is_empty() || kind.trim() == "module" || is_script(kind.trim()) { out.push_str(&js::compact(text, &base, minify).code); }
             else { out.push_str(text); }
         } else if name == "style" && minify { out.push_str(&css(text)); }
         else { out.push_str(text); }

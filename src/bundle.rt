@@ -183,7 +183,7 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
         let body = if (document || script || sheet) && !r.body.is_empty() {
             let text = String::from_utf8_lossy(&r.body).to_string();
             if document { html::process(&text, &url, set.minify, !set.snapshot).into_bytes() }
-            else if script { js::rewrite(&text, &url, set.minify).code.into_bytes() }
+            else if script { js::compact(&text, &url, set.minify).code.into_bytes() }
             else if set.minify { html::css(&text).into_bytes() } else { text.into_bytes() }
         } else { r.body };
         let h = codec::hash(&body);

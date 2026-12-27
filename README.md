@@ -115,7 +115,7 @@ These didn't work by themselves:
 
 - Anything a server has to do: search, logins, multiplayer. Of a streamed video, as on YouTube, only what loaded is kept, which can be all of a short clip but not of a long one.
 - Files that never loaded and that no saved file names. Record by hand to get them.
-- Games that check their own code for changes refuse to run (Cryzen.io is one). That is left as it is.
+- Scripts that read their own text, as many protected games do (Crossy Road is one), are shown it as the site sent it. Some still notice that something was changed and refuse to run (Cryzen.io is one). That is left as it is.
 - An archive in one file is held in memory as a whole, so very large ones open slowly. Use a folder for those.
 - With a folder, a game that loads a file of gigabytes in one go still needs the memory for it, as it does online.
 
@@ -136,6 +136,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     node game.mjs       # only the game, choosing files
     node folder.mjs     # an HTML file with a folder, only the files; HUGE=3 adds a file of 3 GB
     node everything.mjs # --everything, with files hidden in many ways
+    node source.mjs     # scripts that read their own text, and pictures in other sizes
     node names.mjs      # files whose names a script puts together
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox

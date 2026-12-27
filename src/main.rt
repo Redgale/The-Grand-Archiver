@@ -246,6 +246,6 @@ fn pack_file(pack: bool, from: &str, to: &str) -> Result<(), String> {
 /// For tests/js-corpus.mjs.
 fn rewrite_file(from: &str, to: &str) -> Result<(), String> {
     let d = std::fs::read(from).map_err(|e| format!("{}", e))?;
-    let o = js::rewrite(&String::from_utf8_lossy(&d), "https://x.test/dir/app.js", true);
+    let o = js::rewrite(&String::from_utf8_lossy(&d), "https://x.test/dir/app.js", std::env::var("GA_KEEP").is_err());
     std::fs::write(to, o.code.as_bytes()).map_err(|e| format!("{}", e))
 }

@@ -14,6 +14,13 @@ function GA_archive(index, blobs) {
   }
   const words = u => { const i = u.indexOf('?'); return i < 0 ? [] : u.slice(i + 1).split('&'); };
   // The file for a request. Addresses that differ only in their query match the most alike, since many carry a time or a random number.
+  // The same picture in another size, as when a page picks one for a sharper or wider screen than the one it was recorded with.
+  const shape = u => { const p = path(u); if (!/\.(png|jpe?g|webp|avif|gif)$/i.test(p)) return ''; const s = p.split('/').filter(x => !/(^|,)(w|h|width|height)[=_]\d+(,|$)|^\d+x\d+$/.test(x)).join('/').replace(/-\d+x\d+(?=\.\w+$)/, ''); return s; };
+  let shapes; A.sized = u => {
+    const s = shape(u); if (!s) return null;
+    if (!shapes) { shapes = new Map; for (const e of A.index.res) if (e.b != null && (e.m || 'GET') == 'GET' && !(e.s >= 400)) { const k = shape(e.u); if (k) { if (!shapes.has(k)) shapes.set(k, []); shapes.get(k).push(e); } } }
+    const l = shapes.get(s), wide = x => +(/(?:^|[\/,])(?:w|width)[=_](\d+)/.exec(x) || /(\d+)x\d+/.exec(x) || [0, 0])[1]; return l ? l.reduce((a, b) => wide(b.u) > wide(a.u) ? b : a) : null;
+  };
   A.find = (method, url, body, strict) => {
     let m = (method || 'GET').toUpperCase(); if (m == 'HEAD') m = 'GET';
     let u = bare(url), e;
@@ -27,6 +34,7 @@ function GA_archive(index, blobs) {
           for (const x of l) { const v = words(x.u); let n = 0; for (const y of v) n += w.has(y) ? 2 : -1; if (x.s >= 400) n -= 50; if (n > best) { best = n; e = x; } }
         }
       }
+      if (!e && m == 'GET') e = A.sized(u);
       if (!e && u.startsWith('http:')) { u = 'https:' + u.slice(5); continue; }
       if (!e) return null;
       if (!e.r) return e;
@@ -157,6 +165,34 @@ function GA_archive(index, blobs) {
     return tag;
   }) : text;
   // Rewrites code that only comes to be while the page runs, as js.rt does for code that was captured. What it did already stays.
+  // The other way round: what a script looked like before, for those that read their own text.
+  A.source = t => {
+    if (!t.includes('__ga_')) return t;
+    const token = /\s+|\/\/[^\n]*|\/\*[^]*?(?:\*\/|$)|"(?:[^"\\\n]|\\[^])*"?|'(?:[^'\\\n]|\\[^])*'?|[\w$\u0080-\uffff]+|[^]/y, regex = /\/(?:[^\/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+\/[a-z]*/y, piece = /(?:[^`\\$]|\\[^]|\$(?!\{))*(`|\$\{|$)/y;
+    const stack = [], at = s => t.startsWith(s, i); let out = '', i = 0, p = '';
+    const template = () => { piece.lastIndex = i; const m = piece.exec(t); out += m[0]; i = piece.lastIndex; if (m[1] == '${') { stack.push('$'); p = '{'; } else p = '`'; };
+    while (i < t.length) {
+      if (t[i] == '/' && t[i + 1] != '/' && t[i + 1] != '*' && (!p || BEFORE.has(p) || !/[\w$\u0080-\uffff)\]}"'`]$/.test(p))) { regex.lastIndex = i; const m = regex.exec(t); if (m) { out += m[0]; i = regex.lastIndex; p = '`'; continue; } }
+      if (at('[__ga_key(')) { i += 10; stack.push('K'); out += '['; p = '['; continue; }
+      if (at('eval(__ga_code(')) { i += 15; stack.push('E'); out += 'eval('; p = '('; continue; }
+      if (at('__ga_pm(__ga_self).postMessage')) { i += 30; out += p = 'postMessage'; continue; }
+      if (at('location:__ga_location')) { i += 22; out += p = 'location'; continue; }
+      if (at('__ga_import(')) { const m = /__ga_import\("(?:[^"\\]|\\.)*",?/y; m.lastIndex = i; const x = m.exec(t); if (x) { i = m.lastIndex; stack.push('('); out += 'import('; p = '('; continue; } }
+      token.lastIndex = i; const w = token.exec(t)[0]; i = token.lastIndex;
+      if (/^(\s|\/\/|\/\*)/.test(w)) { out += w; continue; }
+      if (w == '`') { out += w; template(); continue; }
+      let to = w;
+      if (w == '{' || w == '(' || w == '[') stack.push(w);
+      else if (w == '}' || w == ')' || w == ']') {
+        const c = stack.pop();
+        if (c == '$' && w == '}') { out += w; template(); continue; }
+        if ((c == 'K' || c == 'E') && w == ')') { i++; to = c == 'K' ? ']' : ')'; }
+      }
+      else if (w == '__ga_location') to = 'location'; else if (w == '__ga_eval') to = 'eval'; else if (w == '"__ga_location"') to = '"location"';
+      out += to; p = to;
+    }
+    return out;
+  };
   const WINDOWS = new Set(['window', 'self', 'top', 'parent', 'globalThis', 'document', 'frames']), BEFORE = new Set('return typeof case in of delete void throw new else do instanceof yield await'.split(' '));
   A.code = (t, base) => {
     if (typeof t != 'string' || !/location|postMessage|\beval\b|\bimport\s*\(|\b(?:window|self|top|parent|globalThis|document|frames)\s*\[/.test(t)) return t;
@@ -272,6 +308,8 @@ function GA_install(A, me) {
   Object.defineProperty(G, '__ga_location', locGet);
   def(G, '__ga_key', function (k) { if (arguments.length > 1) k = arguments[arguments.length - 1]; return k === 'location' ? '__ga_location' : k === 'eval' && W ? '__ga_eval' : k; });
   def(G, '__ga_code', c => A.code(c, base()));
+  // Protected scripts take their own text as the key to the rest of them, so they have to see it as it was sent.
+  const text = Function.prototype.toString, own = {toString() { return this === own ? 'function toString() { [native code] }' : A.source(text.call(this)); }}.toString; def(Function.prototype, 'toString', own);
   const pureEval = G.eval; def(G, '__ga_eval', {eval(c) { return pureEval(A.code(c, base())); }}.eval);
   const Fn = G.Function, code = a => a.length ? [...a.slice(0, -1), A.code(String(a[a.length - 1]), base())] : a;
   G.Function = new Proxy(Fn, {apply: (T, me, a) => T(...code(a)), construct: (T, a, n) => Reflect.construct(T, code(a), n)}); def(Fn.prototype, 'constructor', G.Function);
