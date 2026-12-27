@@ -124,6 +124,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     node basic.mjs      # 49 checks, live page against archive
     node game.mjs       # only the game, choosing files
     node folder.mjs     # an HTML file with a folder, only the files; HUGE=3 adds a file of 3 GB
+    node names.mjs      # files whose names a script puts together
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
     node skip.mjs       # leaving out kinds of files

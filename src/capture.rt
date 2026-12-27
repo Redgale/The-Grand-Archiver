@@ -179,6 +179,8 @@ struct Worker {
     tried: HashSet<String>,
     guessed: HashSet<String>,
     session: String,          // the page's own session
+    aside: Option<(String, String)>, // the session and the frame of an empty tab
+    aside_target: String,
     sessions: Vec<(String, String)>,
     frame: String,
     loaded: bool,
@@ -210,7 +212,7 @@ pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
     let mut w = Worker {
         b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new(), game: J::Null, outside: HashMap::new(), off: Vec::new(), only: J::Null },
-        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), session: String::new(), sessions: Vec::new(),
+        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), session: String::new(), aside: None, aside_target: String::new(), sessions: Vec::new(),
         frame: String::new(), loaded: false, quiet: Instant::now(), asked: HashMap::new(), above: HashMap::new(), homes: HashMap::new(), visited: Vec::new(),
     };
     let result = w.crawl(&start);
@@ -442,6 +444,7 @@ impl Worker {
         self.asked.clear(); self.above.clear(); self.homes.clear();
         self.loaded = false;
         let result = self.record(url);
+        if self.aside.take().is_some() { let _ = self.b.call("", "Target.closeTarget", json::obj(vec![("targetId", json::s(&self.aside_target))]), SHORT); }
         let _ = self.b.call("", "Target.closeTarget", json::obj(vec![("targetId", json::s(&target))]), SHORT);
         self.b.events.clear();
         self.b.replies.clear();
@@ -680,9 +683,10 @@ impl Worker {
             if !self.set.snapshot {
                 let mut have: HashMap<String, Vec<String>> = HashMap::new();
                 for r in &self.cap.res { if r.method == "GET" && r.status < 400 { let path = r.url.split('?').next().unwrap_or(""); have.entry(path.rsplit('/').next().unwrap_or("").to_string()).or_insert(Vec::new()).push(r.url.clone()); } }
+                let page = self.cap.pages.first().map(|p| p.url.clone()).unwrap_or_else(|| self.set.url.clone());
                 for r in &self.cap.res[from..] {
                     if self.cap.outside.contains_key(&r.url) || r.status >= 400 || crate::bundle::tracks(&r.url) || !(r.kind == "Script" || r.mime.contains("javascript") || r.mime.contains("json") || r.url.contains(".json") || r.kind == "Document") { continue; }
-                    maybe.append(&mut scrape::siblings(&r.body, &r.url, &have));
+                    maybe.append(&mut scrape::siblings(&r.body, &r.url, &page, &have));
                     maybe.append(&mut scrape::sounds(&r.body, &have));
                 }
             }
@@ -796,12 +800,28 @@ impl Worker {
         Ok(())
     }
 
+    /// An empty tab. A site's content policy also holds for what is loaded in the name of its page, but not here.
+    fn empty_tab(&mut self) -> Result<(String, String), String> {
+        if let Some(a) = &self.aside { return Ok(a.clone()); }
+        let t = self.b.call("", "Target.createTarget", json::obj(vec![("url", json::s("about:blank")), ("background", J::Bool(true))]), SHORT)?;
+        self.aside_target = t.get("targetId").str().to_string();
+        let a = self.b.call("", "Target.attachToTarget", json::obj(vec![("targetId", json::s(&self.aside_target)), ("flatten", J::Bool(true))]), SHORT)?;
+        let s = a.get("sessionId").str().to_string();
+        let frame = self.b.call(&s, "Page.getFrameTree", none(), SHORT)?.at("frameTree.frame.id").str().to_string();
+        self.aside = Some((s.clone(), frame.clone()));
+        Ok((s, frame))
+    }
+
+    fn ask(&mut self, s: &str, frame: &str, url: &str) -> Result<usize, String> {
+        self.b.post(s, "Network.loadNetworkResource", json::obj(vec![("frameId", json::s(frame)), ("url", json::s(url)), ("options", json::obj(vec![("disableCache", J::Bool(false)), ("includeCredentials", J::Bool(true))]))]))
+    }
+
     fn fetch(&mut self, group: &[String]) -> Result<(), String> {
-        let s = self.session.clone();
-        let mut asked: Vec<(usize, String)> = Vec::new();
+        let own = self.session.clone(); let frame = self.frame.clone();
+        let mut asked: Vec<(usize, String, String)> = Vec::new();
         for u in group {
-            let id = self.b.post(&s, "Network.loadNetworkResource", json::obj(vec![("frameId", json::s(&self.frame)), ("url", json::s(u)), ("options", json::obj(vec![("disableCache", J::Bool(false)), ("includeCredentials", J::Bool(true))]))]))?;
-            asked.push((id, u.clone()));
+            let id = self.ask(&own, &frame, u)?;
+            asked.push((id, u.clone(), own.clone()));
         }
         // The browser answers once it has all of a file, so large ones get time for a slow connection.
         let mut large = 0; for u in group { large += self.lengths.get(u).copied().unwrap_or(0); }
@@ -810,8 +830,14 @@ impl Worker {
             let mut k = 0;
             while k < asked.len() {
                 let answer = match self.b.take(asked[k].0) { Some(a) => a, None => { k += 1; continue; } };
-                let (_, url) = asked.remove(k);
-                let r = match answer { Ok(j) => j.get("resource").clone(), Err(_) => J::Null };
+                let (_, url, s) = asked.remove(k);
+                let r = match answer {
+                    Ok(j) => j.get("resource").clone(),
+                    Err(e) => {
+                        if e.contains("CSP") && s == own { if let Ok((t, f)) = self.empty_tab() { let id = self.ask(&t, &f, &url)?; asked.push((id, url, t)); continue; } }
+                        J::Null
+                    }
+                };
                 let status = r.get("httpStatusCode").int() as usize;
                 let stream = r.get("stream").str().to_string();
                 if !r.get("success").bool() || stream.is_empty() || status >= 400 {
@@ -853,7 +879,7 @@ impl Worker {
             }
             self.b.pump(Duration::from_millis(50))?;
         }
-        for (_, u) in asked { self.cap.missed.push(u); }
+        for (_, u, _) in asked { self.cap.missed.push(u); }
         Ok(())
     }
 }
