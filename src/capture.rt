@@ -8,6 +8,7 @@ use crate::scrape;
 use crate::skip;
 use crate::urls::{self, Scope};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,8 @@ pub struct Settings {
     pub exclude: Vec<String>, // links with any of these in them aren't followed
     pub keep_profile: bool, // use one browser profile each time, so that sign-ins last
     pub compress: u8,       // 0: deflate, 1: Vellum's fast level, 2: its best
+    pub form: u8,           // 0: one HTML file, 1: an HTML file and a folder, 2: only the files
+    pub spill: String,      // a folder for files that are too large to hold, if they needn't end up in one HTML file
     pub base64: bool,       // files as text, not as raw bytes
     pub browser: String,
     pub out: String,
@@ -41,7 +44,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(url: &str) -> Settings {
         Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, snapshot: false, minify: true,
-            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), form: 0, spill: String::new(), base64: false, compress: 0, exclude: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
     }
 }
 
@@ -78,8 +81,26 @@ pub fn say(p: &Shared, text: &str) {
 #[derive(Clone, Debug, Drop)]
 pub struct Res {
     pub url: String, pub method: String, pub post: String, pub kind: String, pub status: usize,
-    pub mime: String, pub headers: Vec<(String, String)>, pub redirect: String, pub body: Vec<u8>,
+    pub mime: String, pub headers: Vec<(String, String)>, pub redirect: String,
+    /// Where the whole file is, if it is too large to hold. `body` then has its beginning, and `size` its length.
+    pub disk: String, pub size: u64,
+    pub body: Vec<u8>,
 }
+
+impl Res {
+    pub fn len(&self) -> u64 { if self.disk.is_empty() { self.body.len() as u64 } else { self.size } }
+    pub fn whole(&self) -> Vec<u8> { if self.disk.is_empty() { self.body.clone() } else { std::fs::read(&self.disk).unwrap_or_default() } }
+}
+
+/// Whether a file is only passed on, so that nothing has to look into it.
+fn opaque(url: &str, kind: &str, mime: &str) -> bool {
+    !matches!(kind, "Document" | "Script" | "Stylesheet") && !["text", "json", "xml", "javascript", "css", "svg"].iter().any(|t| mime.contains(t)) && !matches!(skip::by_name(url), "styles" | "text") && !matches!(url.split('?').next().unwrap_or("").rsplit('.').next().unwrap_or(""), "js" | "mjs" | "html" | "svg")
+}
+
+/// How much of a file on disk stays at hand, to tell what it is.
+const HEAD: usize = 65536;
+/// From here on, a file is streamed to the disk.
+const HUGE: u64 = 40_000_000;
 
 #[derive(Clone, Debug, Drop)]
 pub struct Page { pub url: String, pub title: String }
@@ -152,6 +173,8 @@ struct Worker {
     index: HashSet<String>,
     flights: HashMap<String, Flight>,
     bodies: HashMap<usize, Res>,
+    lengths: HashMap<String, u64>, // what the server said
+    spilled: usize,
     whole: Vec<String>,       // to be fetched again, since the browser didn't keep all of it
     tried: HashSet<String>,
     guessed: HashSet<String>,
@@ -187,7 +210,7 @@ pub fn run(set: &Settings, progress: &Shared) -> Result<Capture, String> {
     let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
     let mut w = Worker {
         b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new(), game: J::Null, outside: HashMap::new(), off: Vec::new(), only: J::Null },
-        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), session: String::new(), sessions: Vec::new(),
+        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), session: String::new(), sessions: Vec::new(),
         frame: String::new(), loaded: false, quiet: Instant::now(), asked: HashMap::new(), above: HashMap::new(), homes: HashMap::new(), visited: Vec::new(),
     };
     let result = w.crawl(&start);
@@ -253,7 +276,7 @@ impl Worker {
 
     fn enter(&mut self, session: &str, kind: &str) -> Result<(), String> {
         self.sessions.push((session.to_string(), kind.to_string()));
-        self.b.post(session, "Network.enable", json::obj(vec![("maxTotalBufferSize", J::Num(1.0e9)), ("maxResourceBufferSize", J::Num(5.0e8)), ("maxPostDataSize", J::Num(1.0e6))]))?;
+        self.b.post(session, "Network.enable", json::obj(vec![("maxTotalBufferSize", J::Num(if self.set.spill.is_empty() { 1.0e9 } else { 4.0e8 })), ("maxResourceBufferSize", J::Num(if self.set.spill.is_empty() { 5.0e8 } else { 7.0e7 })), ("maxPostDataSize", J::Num(1.0e6))]))?;
         self.b.post(session, "Network.setBypassServiceWorker", json::obj(vec![("bypass", J::Bool(true))]))?;
         let agent = self.cap.agent.clone();
         self.b.post(session, "Network.setUserAgentOverride", json::obj(vec![("userAgent", json::s(&agent))]))?;
@@ -307,7 +330,7 @@ impl Worker {
                 if who.is_empty() { who = self.homes.get(&e.session).cloned().unwrap_or("?".to_string()); }
                 self.asked.entry(url.clone()).or_insert(HashSet::new()).insert(who);
                 if !noise(&url, &kind) { self.quiet = Instant::now(); }
-                let res = Res { url, method: r.get("method").str().to_string(), post: r.get("postData").str().to_string(), kind, status: 0, mime: String::new(), headers: Vec::new(), redirect: String::new(), body: Vec::new() };
+                let res = Res { url, method: r.get("method").str().to_string(), post: r.get("postData").str().to_string(), kind, status: 0, mime: String::new(), headers: Vec::new(), redirect: String::new(), disk: String::new(), size: 0, body: Vec::new() };
                 self.flights.insert(id, Flight { res, session: e.session.clone(), started: Instant::now(), answered: false });
             }
             "Network.responseReceived" => if let Some(f) = self.flights.get_mut(&id) {
@@ -316,6 +339,7 @@ impl Worker {
                 f.res.mime = r.get("mimeType").str().to_string();
                 f.res.headers = headers(r.get("headers"));
                 f.answered = true;
+                for (k, v) in &f.res.headers { if k == "content-length" { if let Ok(n) = v.parse::<u64>() { self.lengths.insert(f.res.url.clone(), n); } } }
                 f.session = e.session.clone();
             },
             "Network.loadingFinished" => if let Some(f) = self.flights.remove(&id) {
@@ -324,6 +348,10 @@ impl Worker {
                 if self.index.contains(&key(&r.method, &r.url, &r.post)) { return Ok(()); }
                 if r.status == 206 || r.kind == "Media" { if r.method == "GET" { self.whole.push(r.url.clone()); } return Ok(()); }
                 if r.method == "HEAD" || r.status == 204 || r.status == 304 || r.method == "OPTIONS" { if r.status == 304 { r.status = 200; } self.keep(r); return Ok(()); }
+                // What is huge comes in pieces later on, straight to the disk.
+                let n = self.lengths.get(&r.url).copied().unwrap_or(0).max(p.get("encodedDataLength").num() as u64);
+                self.lengths.insert(r.url.clone(), n);
+                if !self.set.spill.is_empty() && r.method == "GET" && r.status == 200 && n > HUGE { self.whole.push(r.url.clone()); return Ok(()); }
                 let ask = self.b.post(&e.session, "Network.getResponseBody", json::obj(vec![("requestId", json::s(p.get("requestId").str()))]))?;
                 self.bodies.insert(ask, r);
             },
@@ -337,11 +365,17 @@ impl Worker {
         Ok(())
     }
 
-    fn keep(&mut self, r: Res) {
+    fn next_spill(&mut self) -> String { self.spilled += 1; std::path::Path::new(&self.set.spill).join(self.spilled.to_string()).to_string_lossy().to_string() }
+
+    fn keep(&mut self, mut r: Res) {
         if !self.index.insert(key(&r.method, &r.url, &r.post)) { return; }
+        if !self.set.spill.is_empty() && r.disk.is_empty() && r.body.len() > 4 * HEAD && opaque(&r.url, &r.kind, &r.mime) {
+            let to = self.next_spill();
+            if std::fs::write(&to, &r.body).is_ok() { r.disk = to; r.size = r.body.len() as u64; r.body = r.body[..HEAD].to_vec(); }
+        }
         let mut g = self.progress.lock();
         g.files += 1;
-        g.bytes += r.body.len() as u64;
+        g.bytes += r.len();
         drop(g);
         self.cap.res.push(r);
     }
@@ -607,7 +641,7 @@ impl Worker {
         let bare = urls::strip_hash(here).to_string();
         self.cap.res.retain(|r| r.url != bare || r.method != "GET");
         self.index.insert(key("GET", &bare, ""));
-        self.cap.res.push(Res { url: bare, method: "GET".to_string(), post: String::new(), kind: "Document".to_string(), status: 200, mime: "text/html".to_string(), headers: Vec::new(), redirect: String::new(), body: text.str().as_bytes().to_vec() });
+        self.cap.res.push(Res { url: bare, method: "GET".to_string(), post: String::new(), kind: "Document".to_string(), status: 200, mime: "text/html".to_string(), headers: Vec::new(), redirect: String::new(), disk: String::new(), size: 0, body: text.str().as_bytes().to_vec() });
         Ok(())
     }
 
@@ -658,7 +692,7 @@ impl Worker {
                 if self.index.contains(&key("GET", &u, "")) || !self.tried.insert(u.clone()) { continue; }
                 // No need to download what gets left out anyway, except for images, whose size is needed.
                 let kind = skip::by_name(&u);
-                if kind != "images" && self.passes(kind, &u) { self.keep(Res { url: u, method: "GET".to_string(), post: String::new(), kind: "Other".to_string(), status: 200, mime: String::new(), headers: Vec::new(), redirect: String::new(), body: Vec::new() }); continue; }
+                if kind != "images" && self.passes(kind, &u) { self.keep(Res { url: u, method: "GET".to_string(), post: String::new(), kind: "Other".to_string(), status: 200, mime: String::new(), headers: Vec::new(), redirect: String::new(), disk: String::new(), size: 0, body: Vec::new() }); continue; }
                 list.push(u);
             }
             for u in maybe.drain(..) {
@@ -668,6 +702,12 @@ impl Worker {
             }
             if list.is_empty() { return Ok(()); }
             say(&self.progress, &format!("Fetching {} more file{}{}", list.len(), if list.len() == 1 { "" } else { "s" }, if round > 0 { " that those need" } else { "" }));
+            let (huge, list): (Vec<String>, Vec<String>) = list.into_iter().partition(|u| !self.set.spill.is_empty() && self.lengths.get(u).copied().unwrap_or(0) > HUGE);
+            for u in huge {
+                if self.cancelled() { return Err("cancelled".to_string()); }
+                say(&self.progress, &format!("Fetching {} ({:.0} MB)", u, self.lengths.get(&u).copied().unwrap_or(0) as f64 / 1048576.0));
+                if let Err(e) = self.stream(&u) { if self.cancelled() || e.contains("write") { return Err(e); } say(&self.progress, &format!("Couldn't fetch {}: {}", u, e)); self.cap.missed.push(u); }
+            }
             for group in list.chunks(12) {
                 if self.cancelled() { return Err("cancelled".to_string()); }
                 self.fetch(group)?;
@@ -679,6 +719,83 @@ impl Worker {
     /// Whether a file that wasn't loaded yet doesn't have to be. Whoever chooses from the list wants to see it there.
     fn passes(&self, kind: &str, url: &str) -> bool { !self.set.pick && self.set.skip.iter().any(|k| k == kind) && !self.set.keep.iter().any(|k| url.to_lowercase().contains(k.to_lowercase().as_str())) }
 
+    /// Fetches a file of any size. The page asks for it again, and what the server sends is taken before it gets to the page.
+    fn stream(&mut self, url: &str) -> Result<(), String> {
+        let s = self.session.clone(); let frame = self.frame.clone();
+        let _ = self.b.call(&s, "Page.setBypassCSP", json::obj(vec![("enabled", J::Bool(true))]), SHORT)?;
+        let all = json::obj(vec![("urlPattern", json::s("*")), ("requestStage", json::s("Response"))]);
+        let _ = self.b.call(&s, "Fetch.enable", json::obj(vec![("patterns", J::Arr(vec![all]))]), SHORT)?;
+        let result = self.pour(&s, &frame, url);
+        let _ = self.b.call(&s, "Fetch.disable", none(), SHORT);
+        self.b.events.clear();
+        result
+    }
+
+    fn pour(&mut self, s: &str, frame: &str, url: &str) -> Result<(), String> {
+        let world = self.b.call(s, "Page.createIsolatedWorld", json::obj(vec![("frameId", json::s(frame)), ("worldName", json::s("ga-fetch"))]), SHORT)?.get("executionContextId").clone();
+        let code = format!("void fetch({},{{mode:'no-cors',credentials:'include',cache:'no-store'}}).catch(()=>0)", json::quoted(url));
+        let _ = self.b.post(s, "Runtime.evaluate", json::obj(vec![("expression", json::s(&code)), ("contextId", world)]))?;
+        let mut asked = url.to_string();
+        let end = Instant::now() + Duration::from_secs(60);
+        let (id, r) = 'wait: loop {
+            if self.cancelled() { return Err("cancelled".to_string()); }
+            if Instant::now() > end { return Err("the server didn't answer".to_string()); }
+            self.b.pump(Duration::from_millis(100))?;
+            while let Some(e) = self.b.events.pop_front() {
+                if e.method != "Fetch.requestPaused" { continue; }
+                let id = e.params.get("requestId").str().to_string();
+                let status = e.params.get("responseStatusCode").int();
+                if urls::strip_hash(e.params.at("request.url").str()) == asked {
+                    if status == 200 { break 'wait (id, e.params.clone()); }
+                    let mut to = String::new();
+                    if status >= 300 && status < 400 { for h in e.params.get("responseHeaders").arr() { if h.get("name").str().eq_ignore_ascii_case("location") { to = urls::join(&asked, h.get("value").str()).unwrap_or_default(); } } }
+                    if to.is_empty() { let _ = self.b.post(&e.session, "Fetch.failRequest", json::obj(vec![("requestId", json::s(&id)), ("errorReason", json::s("Aborted"))]))?; return Err(if status > 0 { format!("status {}", status) } else { "no connection".to_string() }); }
+                    asked = urls::strip_hash(&to).to_string();
+                }
+                let _ = self.b.post(&e.session, "Fetch.continueRequest", json::obj(vec![("requestId", json::s(&id))]))?;
+            }
+        };
+        let mut head: Vec<(String, String)> = Vec::new();
+        for h in r.get("responseHeaders").arr() { head.push((h.get("name").str().to_ascii_lowercase(), h.get("value").str().to_string())); }
+        let mut mime = String::new();
+        for (n, v) in &head { if n == "content-type" { mime = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase(); } }
+        let stream = self.b.call(s, "Fetch.takeResponseBodyAsStream", json::obj(vec![("requestId", json::s(&id))]), SHORT)?.get("stream").str().to_string();
+        let to = self.next_spill();
+        let mut f = std::fs::File::create(&to).map_err(|e| format!("can't write {}: {}", to, e))?;
+        let mut body: Vec<u8> = Vec::new();
+        let mut size = 0u64; let mut told = Instant::now();
+        // Some pieces are always asked for ahead, so that neither side waits for the other. They come in order.
+        let mut ahead: VecDeque<usize> = VecDeque::new();
+        let mut last = Instant::now();
+        let result = 'read: loop {
+            while ahead.len() < 6 { let n = self.b.post(s, "IO.read", json::obj(vec![("handle", json::s(&stream)), ("size", json::n(1 << 20))]))?; ahead.push_back(n); }
+            let next = ahead.pop_front().unwrap_or(0);
+            let part = loop {
+                if self.cancelled() { break 'read Err("cancelled".to_string()); }
+                match self.b.take(next) { Some(Ok(p)) => break p, Some(Err(e)) => break 'read Err(e), None => {} }
+                if last.elapsed().as_secs() > 120 { break 'read Err("the server stopped sending".to_string()); }
+                self.b.pump(Duration::from_millis(100))?;
+            };
+            last = Instant::now();
+            let bytes = if part.get("base64Encoded").bool() { codec::unb64(part.get("data").str()) } else { part.get("data").str().as_bytes().to_vec() };
+            if body.len() < HEAD { body.extend_from_slice(&bytes[..bytes.len().min(HEAD)]); }
+            if let Err(e) = f.write_all(&bytes) { break Err(format!("can't write {}: {}", to, e)); }
+            size += bytes.len() as u64;
+            self.b.events.clear();
+            if told.elapsed().as_secs() >= 5 { told = Instant::now(); say(&self.progress, &format!("  {:.0} MB", size as f64 / 1048576.0)); }
+            if part.get("eof").bool() { break Ok(()); }
+        };
+        let _ = self.b.post(s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?;
+        let _ = self.b.post(s, "Fetch.failRequest", json::obj(vec![("requestId", json::s(&id)), ("errorReason", json::s("Aborted"))]))?;
+        // A connection that broke looks like the end of the file, unless the server said how long it is.
+        let packed = head.iter().any(|h| h.0 == "content-encoding");
+        let said = head.iter().find(|h| h.0 == "content-length").and_then(|h| h.1.parse::<u64>().ok()).unwrap_or(size);
+        if let Err(e) = result { return Err(e); }
+        if !packed && said != size { return Err(format!("only {} of {} bytes came", size, said)); }
+        self.keep(Res { url: url.to_string(), method: "GET".to_string(), post: String::new(), kind: "Other".to_string(), status: 200, mime, headers: head, redirect: String::new(), disk: to, size, body });
+        Ok(())
+    }
+
     fn fetch(&mut self, group: &[String]) -> Result<(), String> {
         let s = self.session.clone();
         let mut asked: Vec<(usize, String)> = Vec::new();
@@ -686,7 +803,9 @@ impl Worker {
             let id = self.b.post(&s, "Network.loadNetworkResource", json::obj(vec![("frameId", json::s(&self.frame)), ("url", json::s(u)), ("options", json::obj(vec![("disableCache", J::Bool(false)), ("includeCredentials", J::Bool(true))]))]))?;
             asked.push((id, u.clone()));
         }
-        let end = Instant::now() + Duration::from_secs(60);
+        // The browser answers once it has all of a file, so large ones get time for a slow connection.
+        let mut large = 0; for u in group { large += self.lengths.get(u).copied().unwrap_or(0); }
+        let mut end = Instant::now() + Duration::from_secs(60 + (large / 500_000).min(7200));
         while !asked.is_empty() && Instant::now() < end && !self.cancelled() {
             let mut k = 0;
             while k < asked.len() {
@@ -702,20 +821,35 @@ impl Worker {
                 }
                 let mut body: Vec<u8> = Vec::new();
                 let mut good = true;
+                let h = headers(r.get("headers"));
+                let mut mime = String::new();
+                for (n, v) in &h { if n == "content-type" { mime = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase(); } }
+                let aside = !self.set.spill.is_empty() && opaque(&url, "Other", &mime);
+                let mut disk: Option<(String, std::fs::File, u64)> = None;
                 loop {
                     let part = match self.b.call(&s, "IO.read", json::obj(vec![("handle", json::s(&stream)), ("size", json::n(1 << 20))]), Duration::from_secs(60)) { Ok(p) => p, Err(_) => { good = false; break; } };
-                    if part.get("base64Encoded").bool() { body.extend_from_slice(&codec::unb64(part.get("data").str())); } else { body.extend_from_slice(part.get("data").str().as_bytes()); }
+                    let bytes = if part.get("base64Encoded").bool() { codec::unb64(part.get("data").str()) } else { part.get("data").str().as_bytes().to_vec() };
+                    end = end.max(Instant::now() + Duration::from_secs(60));
+                    if let Some((_, f, n)) = &mut disk { *n += bytes.len() as u64; if let Err(e) = f.write_all(&bytes) { return Err(format!("can't write a file: {}", e)); } }
+                    else {
+                        body.extend_from_slice(&bytes);
+                        if aside && body.len() > (1 << 22) {
+                            let to = self.next_spill();
+                            let mut f = std::fs::File::create(&to).map_err(|e| format!("can't write {}: {}", to, e))?;
+                            f.write_all(&body).map_err(|e| format!("can't write {}: {}", to, e))?;
+                            let n = body.len() as u64; body.truncate(HEAD); disk = Some((to, f, n));
+                        }
+                    }
+                    if self.cancelled() { good = false; break; }
                     if part.get("eof").bool() { break; }
                 }
                 let _ = self.b.post(&s, "IO.close", json::obj(vec![("handle", json::s(&stream))]))?;
                 if !good { self.cap.missed.push(url); continue; }
-                let h = headers(r.get("headers"));
-                let mut mime = String::new();
-                for (n, v) in &h { if n == "content-type" { mime = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase(); } }
                 // Many servers answer with their front page for what they don't have.
                 if mime == "text/html" && self.guessed.contains(&url) { continue; }
                 let kind = if mime == "text/css" { "Stylesheet" } else { "Other" };
-                self.keep(Res { url, method: "GET".to_string(), post: String::new(), kind: kind.to_string(), status: 200, mime, headers: h, redirect: String::new(), body });
+                let (disk, size) = match disk { Some((p, _, n)) => (p, n), None => (String::new(), 0) };
+                self.keep(Res { url, method: "GET".to_string(), post: String::new(), kind: kind.to_string(), status: 200, mime, headers: h, redirect: String::new(), disk, size, body });
             }
             self.b.pump(Duration::from_millis(50))?;
         }

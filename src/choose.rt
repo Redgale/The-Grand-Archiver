@@ -32,7 +32,7 @@ pub fn plan(cap: &Capture, set: &Settings) -> Vec<Row> {
         let dropped = !fixed && has(&set.drop, &r.url);
         let on = fixed || (!dropped && (has(&set.keep, &r.url) || !(set.skip.contains(&kind) || (game && far))));
         let path = r.url.split('?').next().unwrap_or("").trim_end_matches('/');
-        rows.push(Row { url: r.url.clone(), name: path.rsplit('/').next().unwrap_or("").to_string(), kind, size: r.body.len(), on, fixed, far, dropped, res: i, part: false });
+        rows.push(Row { url: r.url.clone(), name: path.rsplit('/').next().unwrap_or("").to_string(), kind, size: r.len() as usize, on, fixed, far, dropped, res: i, part: false });
     }
     if game {
         for (i, p) in cap.game.get("parts").arr().iter().enumerate() {
@@ -102,7 +102,7 @@ fn bare(game: &J, url: &str, title: &str) -> Res {
     let stand = game.get("stand").str();
     for (k, v) in game.get("attrs").items() { attrs.push_str(&format!(" {}=\"{}\"", k, text(v.str()))); }
     let page = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title><style>html,body{{margin:0;height:100%;overflow:hidden;background:#101114}}iframe{{display:block;border:0;width:100%;height:100%}}</style>{}</head><body><iframe src=\"{}\"{} allowfullscreen></iframe></body></html>", text(title), if stand.is_empty() { String::new() } else { format!("<script>{}</script>", stand.replace("</", "<\\/")) }, text(game.get("src").str()), attrs);
-    Res { url: url.to_string(), method: "GET".to_string(), post: String::new(), kind: "Document".to_string(), status: 200, mime: "text/html".to_string(), headers: Vec::new(), redirect: String::new(), body: page.into_bytes() }
+    Res { url: url.to_string(), method: "GET".to_string(), post: String::new(), kind: "Document".to_string(), status: 200, mime: "text/html".to_string(), headers: Vec::new(), redirect: String::new(), disk: String::new(), size: 0, body: page.into_bytes() }
 }
 
 /// The list for the app's window, and small pictures to show in it.
@@ -110,8 +110,8 @@ pub fn list(cap: &Capture, rows: &[Row]) -> (J, Vec<String>) {
     let mut out = Vec::new(); let mut small = Vec::new();
     for r in rows {
         let res = if r.part { None } else { Some(&cap.res[r.res]) };
-        let show = match res { Some(x) => r.kind == "images" && !x.body.is_empty() && x.body.len() <= 2000000 && x.status < 400, None => false };
-        small.push(match res { Some(x) if show => format!("data:{};base64,{}", if x.mime.starts_with("image/") { x.mime.as_str() } else { "image/png" }, codec::b64(&x.body)), _ => String::new() });
+        let show = match res { Some(x) => r.kind == "images" && !x.body.is_empty() && x.len() <= 2000000 && x.status < 400, None => false };
+        small.push(match res { Some(x) if show => format!("data:{};base64,{}", if x.mime.starts_with("image/") { x.mime.as_str() } else { "image/png" }, codec::b64(&x.whole())), _ => String::new() });
         out.push(json::obj(vec![("url", json::s(&r.url)), ("name", json::s(&r.name)), ("kind", json::s(&r.kind)), ("size", json::n(r.size)), ("on", J::Bool(r.on)), ("fixed", J::Bool(r.fixed)), ("far", J::Bool(r.far)), ("pic", J::Bool(show))]));
     }
     (J::Arr(out), small)

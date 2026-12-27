@@ -187,6 +187,7 @@ fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
     set.keep_profile = j.get("profile").bool();
     for x in j.get("exclude").str().split_whitespace() { set.exclude.push(x.to_string()); }
     for k in j.get("skip").arr() { if crate::skip::KINDS.contains(&k.str()) { set.skip.push(k.str().to_string()); } }
+    set.form = match j.get("form").str() { "folder" => 1, "files" => 2, _ => 0 };
     set.compress = match j.get("compress").str() { "smaller" => 1, "smallest" => 2, _ => 0 };
     set.threads = match j.get("threads").str() { "on" => "on", "off" => "off", _ => "auto" }.to_string();
     // Only a browser that was found may be started from here.
@@ -203,7 +204,7 @@ fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
         let list: Vec<String> = url.split_whitespace().map(|u| u.to_string()).collect();
         let mut failed = 0; let mut stopped = false;
         for (n, u) in list.iter().enumerate() {
-            let mut s = set.clone(); s.url = u.clone(); s.out = bundle::free_name(&folder, u);
+            let mut s = set.clone(); s.url = u.clone(); s.out = bundle::free_name(&folder, u, set.form);
             if list.len() > 1 { say(&app.progress, &format!("{} of {}: {}", n + 1, list.len(), u)); }
             match crate::archive(s, &app.progress) { Ok(path) => say(&app.progress, &format!("Saved {}", path)), Err(e) => { stopped = app.progress.lock().cancel; if stopped { break; } say(&app.progress, &e); failed += 1; } }
         }
@@ -252,9 +253,11 @@ fn library(folder: &Path) -> Vec<J> {
             if !h.contains("content=\"The Grand Archiver\"") { continue; }
             let title = match (h.find("<title>"), h.find("</title>")) { (Some(a), Some(b)) if b > a => crate::html::decode(&h[a + 7..b]), _ => String::new() };
             let isolated = h.contains("\"isolated\":true") || h.contains("\"threads\":\"on\"");
+            // An archive with a folder tells its size in the first words of its index.
+            let apart = h.find("\"folder\":{\"total\":").map(|i| h[i + 18..].split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").parse::<f64>().unwrap_or(0.0));
             let m = match e.metadata() { Ok(m) => m, Err(_) => continue };
             let when = match m.modified() { Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) { Ok(d) => d.as_secs(), Err(_) => 0 }, Err(_) => 0 };
-            found.push((when, json::obj(vec![("name", json::s(&name)), ("title", json::s(&title)), ("size", J::Num(m.len() as f64)), ("isolated", J::Bool(isolated)), ("small", J::Bool(h.contains("id=\"ga-index\"") && !h.contains("\"packs\":0,") && h.contains("\"packs\":")))])));
+            found.push((when, json::obj(vec![("name", json::s(&name)), ("title", json::s(&title)), ("size", J::Num(m.len() as f64 + apart.unwrap_or(0.0))), ("folder", J::Bool(apart.is_some())), ("isolated", J::Bool(isolated)), ("small", J::Bool(apart.is_some() || h.contains("id=\"ga-index\"") && !h.contains("\"packs\":0,") && h.contains("\"packs\":")))])));
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));

@@ -37,10 +37,16 @@ function GA_archive(index, blobs) {
   A.bytes = e => {
     if (e.b == null) return new Uint8Array(0);
     const b = A.blobs[e.b];
-    return b instanceof Blob ? A.blobs[e.b] = new Uint8Array(new FileReaderSync().readAsArrayBuffer(b)) : b;
+    if (!(b instanceof Blob)) return b;
+    if (typeof FileReaderSync != 'undefined') { const d = new Uint8Array(new FileReaderSync().readAsArrayBuffer(b)); if (b.size < 4e6) A.blobs[e.b] = d; return d; }
+    const t = readNow(b, 'x-user-defined'), out = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) out[i] = t.charCodeAt(i); return out;
   };
+  // A window has no other way to read a file of a folder without waiting.
+  const X = globalThis.XMLHttpRequest, drop = URL.revokeObjectURL.bind(URL), readNow = (b, set) => { const u = make(b), x = new X; try { x.open('GET', u, false); x.overrideMimeType('text/plain; charset=' + set); x.send(); return x.responseText; } finally { drop(u); } };
   A.blob = i => { const b = A.blobs[i]; return b instanceof Blob ? b : (A.asBlob ||= [])[i] ||= new Blob([b]); };
-  A.text = e => new TextDecoder().decode(A.bytes(e));
+  A.text = e => { const b = e.b == null ? null : A.blobs[e.b]; return b instanceof Blob && typeof FileReaderSync == 'undefined' ? readNow(b, 'utf-8') : new TextDecoder().decode(A.bytes(e)); };
+  // The same without reading it, for those who can wait.
+  A.raw = e => e.b != null && A.blobs[e.b] instanceof Blob ? A.blobs[e.b] : A.bytes(e);
   // Some scripts find their own folder in the trace of an error, which shows this name instead of the blob's.
   const mark = u => /\s/.test(u) ? '' : '\n//# sourceURL=' + u;
   const make = (URL.__ga_make || URL.createObjectURL).bind(URL);
@@ -306,12 +312,13 @@ function GA_install(A, me) {
   // ---- the network
   const nullBody = s => s == 204 || s == 205 || s == 304 || s < 200;
   const type = e => e.t || (e.h && e.h['content-type']) || 'application/octet-stream';
-  const respond = (e, method, range) => {
+  const respond = (e, method, range, wait) => {
     const h = new Headers(e.h || {}); if (e.t) h.set('content-type', e.t);
-    let status = e.s || 200, body = method == 'HEAD' || nullBody(status) ? null : A.bytes(e);
-    if (body) h.set('content-length', body.length);
+    let status = e.s || 200, body = method == 'HEAD' || nullBody(status) ? null : wait ? A.raw(e) : A.bytes(e);
+    const long = b => b instanceof Blob ? b.size : b.length;
+    if (body) h.set('content-length', long(body));
     const r = range && status == 200 && body && /bytes=(\d*)-(\d*)/.exec(range);
-    if (r) { const n = body.length, from = r[1] ? +r[1] : n - +r[2], to = r[1] && r[2] ? Math.min(+r[2], n - 1) : n - 1; body = body.subarray(from, to + 1); status = 206; h.set('content-range', `bytes ${from}-${to}/${n}`); h.set('content-length', body.length); }
+    if (r) { const n = long(body), from = r[1] ? +r[1] : n - +r[2], to = r[1] && r[2] ? Math.min(+r[2], n - 1) : n - 1; body = body instanceof Blob ? body.slice(from, to + 1) : body.subarray(from, to + 1); status = 206; h.set('content-range', `bytes ${from}-${to}/${n}`); h.set('content-length', long(body)); }
     return {status, headers: h, body, url: e.u};
   };
   const asResponse = (r, asked) => {
@@ -327,7 +334,7 @@ function GA_install(A, me) {
     const method = (init?.method || q?.method || 'GET').toUpperCase();
     const body = method == 'GET' || method == 'HEAD' ? null : init?.body != null ? await textOf(init.body) : q ? await q.clone().text() : null;
     const e = A.find(method, u, body);
-    if (e) { const range = new Headers(init?.headers || q?.headers || {}).get('range'); return asResponse(respond(e, method, range), u); }
+    if (e) { const range = new Headers(init?.headers || q?.headers || {}).get('range'); return asResponse(respond(e, method, range, true), u); }
     if (live) return N.fetch.call(G, q || u, init);
     debug('missing', method, u); throw new TypeError('Failed to fetch');
   });
@@ -342,7 +349,7 @@ function GA_install(A, me) {
     get response() {
       const _ = this._; if (!_.type || _.type == 'text') return this.responseText;
       if (_.state != 4 || !_.body) return null;
-      return _.value ??= _.type == 'arraybuffer' ? _.body.slice().buffer : _.type == 'blob' ? new Blob([_.body], {type: _.mime || _.headers.get('content-type') || ''}) : _.type == 'json' ? (() => { try { return JSON.parse(new TextDecoder().decode(_.body)); } catch { return null; } })() : this._xml();
+      return _.value ??= _.type == 'arraybuffer' ? (_.own ? _.body : _.body.slice()).buffer : _.type == 'blob' ? new Blob([_.body], {type: _.mime || _.headers.get('content-type') || ''}) : _.type == 'json' ? (() => { try { return JSON.parse(new TextDecoder().decode(_.body)); } catch { return null; } })() : this._xml();
     }
     get responseXML() { return this._.state == 4 && this._.body && typeof DOMParser != 'undefined' ? this._.xml ??= this._xml() : null; }
     _xml() { try { const t = this._.mime || this._.headers.get('content-type') || ''; return new DOMParser().parseFromString(this._decode(), /html/.test(t) ? 'text/html' : 'text/xml'); } catch { return null; } }
@@ -358,7 +365,7 @@ function GA_install(A, me) {
     _finish(r) {
       const _ = this._; _.sent = false;
       if (!r) { _.state = 4; _.status = 0; if (!_.async) throw new DOMException(`Failed to execute 'send' on 'XMLHttpRequest': Failed to load '${_.ask}'.`, 'NetworkError'); this._fire('readystatechange'); this._fire('error', 1); this._fire('loadend', 1); return; }
-      _.status = r.status; _.headers = r.headers; _.url = r.url; _.body = r.body || new Uint8Array(0);
+      _.status = r.status; _.headers = r.headers; _.url = r.url; _.body = r.body || new Uint8Array(0); _.own = r.own;
       if (_.async) { const id = _.id; for (const s of [2, 3]) { _.state = s; this._fire('readystatechange'); if (_.id != id) return; } this._fire('progress', 1); if (_.id != id) return; }
       _.state = 4; this._fire('readystatechange'); this._fire('load', 1); this._fire('loadend', 1);
     }
@@ -377,7 +384,7 @@ function GA_install(A, me) {
       (async () => {
         let r = null;
         if (special) r = await outside();
-        else { const e = A.find(_.method, _.ask, get ? null : await textOf(body)); if (e) r = respond(e, _.method, _.h.range); else if (live) r = await outside(); else debug('missing', _.method, _.ask); }
+        else { const e = A.find(_.method, _.ask, get ? null : await textOf(body)); if (e) { r = respond(e, _.method, _.h.range, true); if (r.body instanceof Blob) { if (_.type == 'blob') { _.value = r.body.slice(0, r.body.size, _.mime || r.headers.get('content-type') || ''); r.body = {length: r.body.size}; } else { r.body = new Uint8Array(await r.body.arrayBuffer()); r.own = true; } } } else if (live) r = await outside(); else debug('missing', _.method, _.ask); }
         await new Promise(f => N.timeout(f)); return r;
       })().catch(() => null).then(r => { if (_.id == id && _.sent) this._finish(r); });
     }
@@ -695,6 +702,48 @@ function GA_only(A, w, base) {
   const keep = () => { tick(); later(keep, 500); }; keep();
 }
 
+// Gets the files of an archive from the folder beside it. The browser has to be shown the folder once, and Chrome and its like remember it.
+async function GA_folder(index, show, bar) {
+  const {name, key, files} = index.folder, MARK = 'grand-archiver.json', ask = r => new Promise((f, j) => { r.onsuccess = () => f(r.result); r.onerror = r.onblocked = () => j(r.error); });
+  const store = async (mode, f) => { const r = indexedDB.open('grand-archiver-folders', 1); r.onupgradeneeded = () => r.result.createObjectStore('folders'); const db = await Promise.race([ask(r), new Promise((_, j) => setTimeout(j, 3000, Error('no store')))]); try { return await ask(f(db.transaction('folders', mode).objectStore('folders'))); } finally { db.close(); } };
+  const right = t => { try { return JSON.parse(t).key == key; } catch { return false; } };
+  // The folder itself, or the one that it is in.
+  const find = async h => { const ok = async d => { try { return right(await (await (await d.getFileHandle(MARK)).getFile()).text()); } catch { return false; } }; if (await ok(h)) return h; try { const d = await h.getDirectoryHandle(name); if (await ok(d)) return d; } catch {} return null; };
+  const each = async get => {
+    const out = Array(files.length); let next = 0, done = 0, lost = [];
+    await Promise.all(Array.from({length: 32}, async () => { while (next < files.length) { const i = next++; try { out[i] = await get(files[i]); } catch {} if (!out[i]) { lost.push(files[i]); out[i] = new Blob([]); } if (!(++done % 50)) bar.style.width = done / files.length * 100 + '%'; } }));
+    if (lost.length == files.length) throw Error('its folder is empty');
+    if (lost.length) { console.warn('Missing from the folder:', lost); const gone = new Set(lost); for (const e of index.res) if (e.b != null && gone.has(files[e.b])) { e.s = 404; delete e.b; } }
+    return out;
+  };
+  const read = h => { const dirs = new Map([['', Promise.resolve(h)]]), dir = p => { if (!dirs.has(p)) { const i = p.lastIndexOf('/'); dirs.set(p, dir(i < 0 ? '' : p.slice(0, i)).then(d => d.getDirectoryHandle(p.slice(i + 1)))); } return dirs.get(p); }; return each(async p => { const i = p.lastIndexOf('/'); return (await (await dir(i < 0 ? '' : p.slice(0, i))).getFileHandle(p.slice(i + 1))).getFile(); }); };
+  const kept = await store('readonly', s => s.get(key)).catch(() => null);
+  if (kept) try { if (await kept.queryPermission({mode: 'read'}) == 'granted' && await find(kept)) return await read(kept); } catch {}
+  // Now someone has to press a button, since no page may look into folders unasked.
+  return new Promise((done, fail) => {
+    const box = document.getElementById('ga-load'), bars = document.getElementById('ga-bar'), b = document.createElement('button'), more = document.createElement('div'), pick = typeof showDirectoryPicker == 'function'; let known = kept;
+    b.style.cssText = 'font:600 16px system-ui,sans-serif;padding:12px 22px;border:0;border-radius:9px;background:#e0a84a;color:#20190b;cursor:pointer'; more.style.cssText = 'max-width:440px;line-height:1.5;color:#9aa1ad;font-size:14px';
+    bars.hidden = true; box.append(b, more);
+    const say = t => { show.textContent = t; }, use = async h => { const d = await find(h); if (!d) { say(`That isn't the folder “${name}” of this archive.`); known = null; label(); return; } await store('readwrite', s => s.put(d, key)).catch(() => 0); start(read(d)); };
+    const start = p => { b.remove(); more.remove(); bars.hidden = false; say('Opening the archive'); window.ondrop = window.ondragover = null; p.then(done, fail); };
+    const label = () => { b.textContent = known ? 'Open' : 'Choose the folder'; more.textContent = known ? 'The browser asks whether this page may see its files.' : `Its files are in “${name}”, next to this page. Choose that folder${pick ? ', or drop it here' : ''}. Nothing is sent anywhere.`; };
+    say(document.title); label(); b.focus();
+    const input = document.createElement('input'); input.type = 'file'; input.webkitdirectory = true; input.hidden = true; box.append(input);
+    input.onchange = async () => {
+      const map = new Map([...input.files].map(f => [f.webkitRelativePath || f.name, f])); let at = null;
+      for (const [p, f] of map) if (p.endsWith('/' + MARK) && right(await f.text())) { at = p.slice(0, -MARK.length); break; }
+      if (at == null) say(`That isn't the folder “${name}” of this archive.`); else start(each(async p => map.get(at + p)));
+    };
+    b.onclick = async () => {
+      if (known) { try { if (await known.requestPermission({mode: 'read'}) == 'granted') { if (await find(known)) return await use(known); known = null; label(); say(`The folder “${name}” isn't where it was.`); } } catch { known = null; label(); } return; }
+      if (!pick) return input.click();
+      try { await use(await showDirectoryPicker({id: 'grand-archiver', mode: 'read'})); } catch (e) { if (e.name != 'AbortError') input.click(); }
+    };
+    window.ondragover = e => e.preventDefault();
+    window.ondrop = async e => { e.preventDefault(); const x = e.dataTransfer.items[0]; try { const h = await x?.getAsFileSystemHandle?.(); if (h && h.kind == 'directory') await use(h); else say('Drop the whole folder.'); } catch { say('That folder can\'t be read. Use the button.'); } };
+  });
+}
+
 async function GA_boot() {
   const $ = id => document.getElementById(id), show = $('ga-say'), bar = document.querySelector('#ga-bar i');
   try {
@@ -712,7 +761,8 @@ async function GA_boot() {
       for (let i = 0; i < t.length; i++) { let c = chars[t.charCodeAt(i)]; if (c == 27) c = chars[t.charCodeAt(++i)] - 64; out[n++] = c; }
       return out.subarray(0, n);
     };
-    const index = JSON.parse($('ga-index').textContent), n = index.sizes.length, blobs = Array(n), inside = new Set(index.packed);
+    const index = JSON.parse($('ga-index').textContent), n = index.folder ? 0 : index.sizes.length, blobs = Array(n), inside = new Set(index.packed);
+    if (index.folder) blobs.push(...await GA_folder(index, show, bar));
     let done = 0, next = 0;
     const unpack = async i => {
       if (inside.has(i)) return;

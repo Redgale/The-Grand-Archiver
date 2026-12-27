@@ -25,10 +25,13 @@ const HELP: &str = "The Grand Archiver
   grand-archiver                       open the app
   grand-archiver URL [OPTION]...       archive from the command line
 
-  grand-archiver repack FILE [-o FILE] [--compress LEVEL] [--base64]    write an archive anew, without visiting the site
+  grand-archiver repack FILE [-o FILE] [--compress LEVEL] [--base64] [--folder]    write an archive anew, without visiting the site
   grand-archiver extract FILE FOLDER     take the files out of an archive
   grand-archiver serve FILE            serve an archive with real threads allowed, instead of imaginary ones
 
+  --folder             an HTML file and a folder with the files, for large games and whole sites; the page asks for the
+                       folder and reads each file when it is needed
+  --files              only the files, in a folder, as the site sent them; no page to open them with
   -o, --out FILE       where to write it (default: a name from the address, here); a folder for several addresses
   --scope SCOPE        page (default), path, host, or site (the host and its subdomains)
   --pages N            the most pages to visit (default 50)
@@ -60,6 +63,20 @@ pub fn archive(mut set: Settings, progress: &Shared) -> Result<String, String> {
     if !set.url.contains("://") { set.url = format!("https://{}", set.url.trim()); }
     if set.browser.is_empty() { set.browser = browser::find_all().first().cloned().ok_or_else(|| "No Chrome, Chromium, Edge or Brave was found. Install one, or name it with --browser.".to_string())?; }
     if set.out.is_empty() { set.out = bundle::file_name(&set.url); }
+    if set.form == 2 { if let Some(s) = set.out.strip_suffix(".html") { set.out = s.to_string(); } }
+    if set.form == 0 { return record(&set, progress); }
+    if set.compress > 0 || set.base64 { say(progress, "Files in a folder stay as they are, so they aren't compressed"); }
+    bundle::check(&set.out, set.form, set.form == 1)?;
+    // Large files wait here, beside where they end up, so that they only have to be moved.
+    set.spill = format!("{}.{:08x}.loading", set.out, net::random() as u32);
+    std::fs::create_dir_all(&set.spill).map_err(|e| format!("can't make {}: {}", set.spill, e))?;
+    let r = record(&set, progress);
+    let _ = std::fs::remove_dir_all(&set.spill);
+    r
+}
+
+fn record(from: &Settings, progress: &Shared) -> Result<String, String> {
+    let mut set = from.clone();
     progress.lock().state = "running".to_string();
     if set.game { set.scope = Scope::Page; set.snapshot = false; }
     let mut cap = capture::run(&set, progress)?;
@@ -76,10 +93,13 @@ pub fn archive(mut set: Settings, progress: &Shared) -> Result<String, String> {
         let chosen: std::collections::HashSet<usize> = chosen.into_iter().collect();
         for (i, r) in rows.iter_mut().enumerate() { r.on = r.fixed || chosen.contains(&i); }
     }
-    let note = choose::apply(&mut cap, &rows, set.bare);
-    if !note.is_empty() { say(progress, note); }
-    progress.lock().state = "packing".to_string();
-    let size = bundle::write(cap, &set, progress, &set.out)?;
+    if set.form == 2 { progress.lock().state = "packing".to_string(); }
+    let size = if set.form == 2 { bundle::assets(&cap, &rows, progress, &set.out)? } else {
+        let note = choose::apply(&mut cap, &rows, set.bare);
+        if !note.is_empty() { say(progress, note); }
+        progress.lock().state = "packing".to_string();
+        bundle::write(cap, &set, progress, &set.out)?
+    };
     let mut g = progress.lock();
     g.size = size;
     g.missed = missed;
@@ -111,6 +131,8 @@ fn command(args: &[String]) -> Result<(), String> {
             }
             "--compress" => { set.compress = level(&value(i)?)?; i += 1; }
             "--base64" => set.base64 = true,
+            "--folder" => set.form = 1,
+            "--files" => set.form = 2,
             "--game" => set.game = true,
             "--no-page-code" => { set.game = true; set.bare = true; }
             "--keep" => { set.keep.push(value(i)?); i += 1; }
@@ -138,7 +160,7 @@ fn command(args: &[String]) -> Result<(), String> {
     for u in &list {
         let mut s = set.clone(); s.url = u.clone();
         println!("{}", u);
-        s.out = bundle::free_name(std::path::Path::new(&folder), u);
+        s.out = bundle::free_name(std::path::Path::new(&folder), u, set.form);
         if let Err(e) = one(s) { println!("error: {}", e); failed += 1; }
     }
     if failed > 0 { Err(format!("{} of {} couldn't be archived", failed, list.len())) } else { Ok(()) }
@@ -193,6 +215,7 @@ fn repack(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
             ("--base64", _) => { set.base64 = true; i += 1; continue; }
+            ("--folder", _) => { set.form = 1; i += 1; continue; }
             ("-o", Some(v)) => to = v.clone(),
             ("--compress", Some(v)) => set.compress = level(v)?,
             (a, _) => return Err(format!("repack knows no {}", a)),
@@ -201,7 +224,9 @@ fn repack(args: &[String]) -> Result<(), String> {
     }
     let was = std::fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
     let size = bundle::repack(&from, &mut set, &Arc::new(Mutex::new(Progress::new())), &to)?;
-    println!("Wrote {} ({:.1} MB, was {:.1} MB)", to, size as f64 / 1048576.0, was as f64 / 1048576.0);
+    // The size of an archive with a folder isn't that of its page.
+    if std::path::Path::new(&bundle::folder_of(&from)).is_dir() { println!("Wrote {} ({:.1} MB)", to, size as f64 / 1048576.0); }
+    else { println!("Wrote {} ({:.1} MB, was {:.1} MB)", to, size as f64 / 1048576.0, was as f64 / 1048576.0); }
     Ok(())
 }
 

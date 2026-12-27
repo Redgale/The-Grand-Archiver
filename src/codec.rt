@@ -31,14 +31,24 @@ pub fn b64(data: &[u8]) -> String {
 }
 
 pub fn unb64(text: &str) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 4 * 3 + 3);
+    let mut table = [255u8; 256];
+    for i in 0..64 { table[ALPHABET[i] as usize] = i as u8; }
+    table[b'-' as usize] = 62; table[b'_' as usize] = 63;
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() / 4 * 3 + 3);
+    let mut i = 0;
+    // Four at a time, for as long as there is nothing but the alphabet.
+    while i + 4 <= b.len() {
+        let (p, q, r, s) = (table[b[i] as usize], table[b[i + 1] as usize], table[b[i + 2] as usize], table[b[i + 3] as usize]);
+        if (p | q | r | s) > 63 { break; }
+        out.extend_from_slice(&[p << 2 | q >> 4, q << 4 | r >> 2, r << 6 | s]);
+        i += 4;
+    }
     let mut acc = 0u32;
     let mut bits = 0u32;
-    for &c in text.as_bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62, b'/' | b'_' => 63, _ => continue,
-        };
+    for &c in &b[i..] {
+        let v = table[c as usize];
+        if v > 63 { continue; }
         acc = (acc << 6 | v as u32) & 0xFFFFFF;
         bits += 6;
         if bits >= 8 { bits -= 8; out.push((acc >> bits & 255) as u8); }

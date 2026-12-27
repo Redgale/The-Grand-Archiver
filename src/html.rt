@@ -9,7 +9,23 @@ pub struct Attr { pub name: String, pub value: String, pub from: usize, pub to: 
 
 pub fn decode(text: &str) -> String {
     if !text.contains('&') { return text.to_string(); }
-    text.replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&apos;", "'")
+    // Characters by number, like &#246; or &#xF6;.
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("&#") {
+        plain.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.bytes().take(12).position(|c| c == b';').unwrap_or(0);
+        let mut found = None;
+        if end > 2 {
+            let n = &rest[2..end];
+            let code = if n.starts_with('x') || n.starts_with('X') { u32::from_str_radix(&n[1..], 16) } else { n.parse::<u32>() };
+            if let Ok(c) = code { if c > 0 { found = char::from_u32(c); } }
+        }
+        match found { Some(c) => { plain.push(c); rest = &rest[end + 1..]; } None => { plain.push_str("&#"); rest = &rest[2..]; } }
+    }
+    plain.push_str(rest);
+    plain.replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&apos;", "'")
         .replace("&lt;", "<").replace("&gt;", ">").replace("&#x2F;", "/").replace("&#47;", "/").replace("&amp;", "&")
 }
 pub fn encode(text: &str) -> String { text.replace('&', "&amp;").replace('"', "&quot;") }

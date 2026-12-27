@@ -28,6 +28,20 @@ From a terminal:
 - If the page draws the game itself, without a frame, the box around the game comes along at its own size, with the score or buttons in it.
 - If no game is found, or the page is nothing but the game, everything is kept, and the log says so. Games made of plain page elements, without a frame or a canvas, aren't recognised.
 
+### A folder instead of one file
+
+**What you get** in the app has three choices:
+
+- **One HTML file**, as described above.
+- **HTML and a folder** (`--folder`): a small `game.html`, and `game_files` beside it with everything else under its own name. The page reads each file only when the site asks for it, so this suits whole sites and games of gigabytes. Large files go straight to the disk while recording, too.
+- **Just the files** (`--files`): a folder with the site's files as the server sent them, sorted by address. There is no page to open them with. It goes well with **Let me choose the files**.
+
+A browser doesn't let a page look into folders by itself. The first time, press **Choose the folder** and pick `game_files`, or drop it on the page. Chrome, Edge and other Chromium browsers remember it, and at most ask again whether the page may see it. Browsers without that feature, such as Firefox, need the folder picked again each time a page is opened, also when following a link in the archive.
+
+Keep the two together when you move them, and keep the folder's name. The files in it can be changed. They aren't compressed, so `--compress` does nothing here. `grand-archiver repack game.html --folder -o big.html` turns a single file into this kind, and without `--folder` it goes the other way.
+
+An existing folder is only ever replaced if it belongs to an archive, by `--folder` with the same name. Otherwise a folder that isn't empty is left alone.
+
 ### Choosing the files
 
 Tick **Let me choose the files**, and once the site has loaded, the app lists everything that was found, with a tick, a preview, the kind and the size of each. The kinds at the top tick or untick all of theirs, shift and a click does a range, and the search narrows the list. What you chose to leave out starts unticked, so you can leave out all images and tick the two you want.
@@ -91,7 +105,8 @@ These didn't work by themselves:
 - Anything a server has to do: search, logins, multiplayer. Of a streamed video, as on YouTube, only what loaded is kept, which can be all of a short clip but not of a long one.
 - Files that never loaded and that no saved file names. Record by hand to get them.
 - Games that check their own code for changes refuse to run (Cryzen.io is one). That is left as it is.
-- Archives hold the whole site in memory, so very large ones open slowly.
+- An archive in one file is held in memory as a whole, so very large ones open slowly. Use a folder for those.
+- With a folder, a game that loads a file of gigabytes in one go still needs the memory for it, as it does online.
 
 Archives are for your own use. What is in them still belongs to whoever made it.
 
@@ -108,6 +123,7 @@ The program is written in Rattle. The first build downloads a pinned compiler an
     cd tests && npm install
     node basic.mjs      # 49 checks, live page against archive
     node game.mjs       # only the game, choosing files
+    node folder.mjs     # an HTML file with a folder, only the files; HUGE=3 adds a file of 3 GB
     node threads.mjs    # pthread programs from a file
     node modes.mjs      # scopes, snapshot, links, workers, serving, Firefox
     node skip.mjs       # leaving out kinds of files

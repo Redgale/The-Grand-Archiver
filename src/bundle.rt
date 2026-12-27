@@ -146,6 +146,7 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
     let mut known: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut kinds: Vec<Kind> = Vec::new();
     let mut entries: Vec<J> = Vec::new();
+    let mut disks: Vec<String> = Vec::new();
     let mut left = 0;
     let mut sorts: Vec<String> = Vec::new();
     for (n, mut r) in res.into_iter().enumerate() {
@@ -158,6 +159,7 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
             if set.live && game.is_null() { continue; }
             // A page waits for its style sheets, so around a game these are there but empty.
             if what == "styles" && !game.is_null() { r.body = Vec::new(); } else { skip::replace(&mut r, &what); }
+            r.disk = String::new();
         }
         let mut item = vec![("u", json::s(&r.url))];
         if r.method != "GET" { item.push(("m", json::s(&r.method))); }
@@ -177,6 +179,7 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
         for (k, v) in &r.headers { if keeps(k) && v.len() < 2000 { kept.push((k.clone(), json::s(v))); } }
         if !kept.is_empty() { item.push(("h", J::Obj(kept))); }
         let url = r.url.clone();
+        if !r.disk.is_empty() { item.push(("b", json::n(files.len()))); kinds.push(Kind::Data); files.push(Vec::new()); disks.push(r.disk.clone()); entries.push(json::obj(item)); continue; }
         let body = if (document || script || sheet) && !r.body.is_empty() {
             let text = String::from_utf8_lossy(&r.body).to_string();
             if document { html::process(&text, &url, set.minify, !set.snapshot).into_bytes() }
@@ -186,10 +189,10 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
         let h = codec::hash(&body);
         let same = known.entry(h).or_default();
         let mut at = None;
-        for &k in same.iter() { if files[k] == body { at = Some(k); } }
+        for &k in same.iter() { if disks[k].is_empty() && files[k] == body { at = Some(k); } }
         let at = match at { Some(k) => k, None => {
             kinds.push(if document || mime.contains("svg") { Kind::Page } else if script { Kind::Script } else if sheet { Kind::Style } else if mime.contains("json") { Kind::Json } else { Kind::of(&body) });
-            same.push(files.len()); files.push(body); files.len() - 1
+            same.push(files.len()); disks.push(String::new()); files.push(body); files.len() - 1
         } };
         item.push(("b", json::n(at)));
         entries.push(json::obj(item));
@@ -198,15 +201,18 @@ pub fn write(cap: Capture, set: &Settings, progress: &Shared, path: &str) -> Res
     say(progress, &format!("Packing {} files", files.len()));
     let mut list: Vec<(String, String)> = Vec::new();
     for p in &pages { list.push((p.url.clone(), p.title.clone())); }
-    emit(Contents { files, kinds, entries, pages: list, isolated, agent, only }, set, progress, path)
+    let c = Contents { files, disks, kinds, entries, pages: list, isolated, agent, only };
+    if set.form == 1 { emit_folder(c, set, path) } else { emit(c, set, progress, path) }
 }
 
 /// All that goes into an archive. `kinds` tells what each file is; `entries` are the addresses, as the index has them.
 #[derive(Drop)]
-struct Contents { files: Vec<Vec<u8>>, kinds: Vec<Kind>, entries: Vec<J>, pages: Vec<(String, String)>, isolated: bool, agent: String, only: J }
+struct Contents { files: Vec<Vec<u8>>, disks: Vec<String>, kinds: Vec<Kind>, entries: Vec<J>, pages: Vec<(String, String)>, isolated: bool, agent: String, only: J }
 
 fn emit(what: Contents, set: &Settings, progress: &Shared, path: &str) -> Result<u64, String> {
-    let Contents { files, kinds, entries, pages, isolated, agent, only } = what;
+    let Contents { files, disks: _, kinds, entries, pages, isolated, agent, only } = what;
+    let mut sum = 0; for f in &files { sum += f.len(); }
+    if sum > 600_000_000 { say(progress, "That is a lot for one file, and will open slowly. An HTML file with a folder suits it better."); }
     let blobs = pack_all(files);
     let (order, packs) = if set.compress > 0 { squeeze(&blobs, &kinds, if set.compress > 1 { Level::Best } else { Level::Fast }, progress) } else { (Vec::new(), Vec::new()) };
     // The unpacker has to go along, which for a small archive can cost more than it saves.
@@ -232,7 +238,7 @@ fn emit(what: Contents, set: &Settings, progress: &Shared, path: &str) -> Result
     let part = format!("{}.part", path);
     let f = std::fs::File::create(&part).map_err(|e| format!("can't write {}: {}", part, e))?;
     let mut w = BufWriter::with_capacity(1 << 20, f);
-    let csp = if set.live { "" } else { "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src data: blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; form-action 'none'; base-uri *\">" };
+    let csp = policy(set);
     let mut ok = Ok(());
     let head = LOADER.replace("{{TITLE}}", &ascii(&html::encode(&title).replace('<', "&lt;"), false)).replace("{{CSP}}", csp).replace("{{CHARSET}}", if set.base64 { "utf-8" } else { "windows-1252" })
         .replace("{{AGAIN}}", if set.base64 { "" } else { "<script>if(document.characterSet!='windows-1252')__ga_again=fetch(location.href).then(r=>r.arrayBuffer())</script>" });
@@ -302,6 +308,16 @@ fn load(path: &str, set: &mut Settings) -> Result<Contents, String> {
     set.threads = index.get("threads").str().to_string(); set.live = index.get("live").bool(); set.keep_links = index.get("links").bool(); set.snapshot = index.get("snapshot").bool();
     let sizes = index.get("sizes").arr();
     let mut files: Vec<Vec<u8>> = Vec::new();
+    let names = index.at("folder.files").arr();
+    if !names.is_empty() {
+        let plain = |t: &str| !t.is_empty() && !t.split('/').any(|p| p.is_empty() || p == "." || p == ".." || p.contains('\\') || p.contains(':'));
+        let name = index.at("folder.name").str();
+        if !plain(name) || name.contains('/') { return Err(bad()); }
+        let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default().join(name);
+        for n in names { if !plain(n.str()) { return Err(bad()); } let p = dir.join(n.str()); files.push(std::fs::read(&p).map_err(|e| format!("can't read {}: {}", p.display(), e))?); }
+        if names.len() != sizes.len() { return Err(bad()); }
+    }
+    else {
     for _ in 0..sizes.len() { files.push(Vec::new()); }
     let packed: Vec<usize> = index.get("packed").arr().iter().map(|x| x.num() as usize).collect();
     let mut all: Vec<u8> = Vec::new();
@@ -324,6 +340,8 @@ fn load(path: &str, set: &mut Settings) -> Result<Contents, String> {
         let size = sizes[i].num();
         files[i] = if size > 0.0 { codec::inflate(&b, size as usize).ok_or_else(bad)? } else { b };
     }
+    }
+    let disks = vec![String::new(); files.len()];
     let mut kinds = Vec::new(); for f in &files { kinds.push(Kind::of(f)); }
     let entries = index.get("res").arr().to_vec();
     for e in &entries {
@@ -334,39 +352,177 @@ fn load(path: &str, set: &mut Settings) -> Result<Contents, String> {
     }
     let mut pages = Vec::new(); for p in index.get("pages").arr() { pages.push((p.get("u").str().to_string(), p.get("t").str().to_string())); }
     if pages.is_empty() { return Err(bad()); }
-    Ok(Contents { files, kinds, entries, pages, isolated: index.get("isolated").bool(), agent: index.get("agent").str().to_string(), only: index.get("only").clone() })
+    Ok(Contents { files, disks, kinds, entries, pages, isolated: index.get("isolated").bool(), agent: index.get("agent").str().to_string(), only: index.get("only").clone() })
 }
 
 /// Writes an archive anew, with other compression, or with this version of the app's code.
 pub fn repack(from: &str, set: &mut Settings, progress: &Shared, to: &str) -> Result<u64, String> {
     let c = load(from, set)?;
-    emit(c, set, progress, to)
+    if set.form == 1 { check(to, 1, true)?; emit_folder(c, set, to) } else { emit(c, set, progress, to) }
 }
 
 /// Takes the files out of an archive, into folders named like their addresses.
 pub fn extract(from: &str, to: &str) -> Result<usize, String> {
     let mut set = Settings::new("");
     let c = load(from, &mut set)?;
-    let mut n = 0; let mut used = std::collections::HashSet::new();
+    let mut places = Places::new(std::path::Path::new(to)); let mut n = 0;
     for e in &c.entries {
         let b = match e.get("b") { J::Num(b) => *b as usize, _ => continue };
-        let u = match urls::parse(e.get("u").str()) { Some(u) => u, None => continue };
-        // No part of an address may lead out of the folder, or be a name that a system refuses.
-        let clean = |t: &str| -> String { let mut o: String = t.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '+' | '=' | ',' | '@' | ' ') { c } else { '_' }).take(120).collect(); while o.ends_with('.') || o.ends_with(' ') { o.pop(); } let stem = o.split('.').next().unwrap_or("").to_ascii_lowercase(); if o.is_empty() || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) { o.insert(0, '_'); } o };
-        let mut dir = std::path::PathBuf::from(to); dir.push(clean(&u.host));
-        let parts: Vec<&str> = u.path.split('/').filter(|p| !p.is_empty()).collect();
-        let last = if u.path.ends_with('/') || parts.is_empty() { "index.html".to_string() } else { clean(parts[parts.len() - 1]) };
-        let deep = if u.path.ends_with('/') { parts.len() } else { parts.len().saturating_sub(1) };
-        for p in &parts[..deep] { dir.push(clean(p)); }
-        if std::fs::create_dir_all(&dir).is_err() { dir = std::path::PathBuf::from(to); dir.push("_"); std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {}", dir.display(), e))?; }
-        let mut name = last.clone(); let mut k = 2;
-        while used.contains(&dir.join(&name).to_string_lossy().to_lowercase()) || dir.join(&name).is_dir() { name = format!("{}-{}", k, last); k += 1; }
-        used.insert(dir.join(&name).to_string_lossy().to_lowercase());
-        std::fs::write(dir.join(&name), &c.files[b]).map_err(|e| format!("can't write {}: {}", name, e))?;
+        let rel = places.take(e.get("u").str(), e.get("t").str())?;
+        places.put(&rel, &c.files[b], "")?;
         n += 1;
     }
     Ok(n)
 }
+
+/// Gives files their places in a folder, named like their addresses.
+#[derive(Drop)]
+struct Places { root: std::path::PathBuf, used: std::collections::HashSet<String> }
+
+impl Places {
+    fn new(root: &std::path::Path) -> Places { let mut used = std::collections::HashSet::new(); used.insert(MARK.to_string()); Places { root: root.to_path_buf(), used } }
+
+    /// A path in the folder that nothing has yet, with `/` between its parts. Its folder is there afterwards.
+    fn take(&mut self, url: &str, mime: &str) -> Result<String, String> {
+        // No part of an address may lead out of the folder, or be a name that a system or a browser refuses.
+        let clean = |t: &str| -> String {
+            let mut o: String = t.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=' | ',' | '@') { c } else { '_' }).take(80).collect();
+            while o.ends_with('.') { o.pop(); }
+            let stem = o.split('.').next().unwrap_or("").to_ascii_lowercase();
+            if o.is_empty() || o.starts_with('.') || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) { o.insert(0, '_'); }
+            let low = o.to_ascii_lowercase();
+            for x in [".lnk", ".local", ".scf", ".url"] { if low.ends_with(x) { o.push('_'); break; } }
+            o
+        };
+        let (host, path) = match urls::parse(url) { Some(u) => (clean(&u.host), u.path.clone()), None => ("_".to_string(), "/file".to_string()) };
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let folder = path.ends_with('/') || parts.is_empty();
+        let mut name = if folder { "index".to_string() } else { let l = parts[parts.len() - 1]; if l.chars().count() > 80 { let e = match l.rfind('.') { Some(d) if l.len() - d < 9 => l[d..].to_string(), _ => String::new() }; let head: String = l.chars().take(70).collect(); clean(&format!("{}{}", head, e)) } else { clean(l) } };
+        // A file without an ending gets the one of its type, so that other programs know what it is.
+        let known = match name.rfind('.') { Some(d) => d > 0 && name.len() - d <= 9 && name[d + 1..].bytes().all(|c| c.is_ascii_alphanumeric()) && name[d + 1..].bytes().any(|c| c.is_ascii_alphabetic()), None => false };
+        if !known {
+            let m = mime.split(';').next().unwrap_or("").trim();
+            name.push_str(match m { "text/html" => ".html", "text/css" => ".css", "text/javascript" | "application/javascript" | "application/x-javascript" => ".js", "application/json" => ".json", "image/png" => ".png", "image/jpeg" => ".jpg", "image/webp" => ".webp", "image/gif" => ".gif", "image/avif" => ".avif", "image/svg+xml" => ".svg", "image/x-icon" | "image/vnd.microsoft.icon" => ".ico",
+                "audio/mpeg" => ".mp3", "audio/ogg" => ".ogg", "audio/wav" | "audio/x-wav" => ".wav", "audio/mp4" => ".m4a", "video/mp4" => ".mp4", "video/webm" => ".webm", "font/woff2" => ".woff2", "font/woff" => ".woff", "font/ttf" => ".ttf", "application/wasm" => ".wasm", "text/plain" => ".txt", "text/xml" | "application/xml" => ".xml", _ => if folder { ".html" } else { "" } });
+        }
+        let mut dir = host;
+        let deep = if folder { parts.len() } else { parts.len() - 1 };
+        for p in &parts[..deep] { dir.push('/'); dir.push_str(&clean(p)); }
+        // Windows allows 260 characters for all of a path.
+        if dir.len() > 110 || !self.folder(&dir) { dir = "_long".to_string(); if !self.folder(&dir) { return Err(format!("can't make {}", self.root.join(&dir).display())); } }
+        let mut k = 1;
+        loop {
+            let rel = if k == 1 { format!("{}/{}", dir, name) } else { format!("{}/{}-{}", dir, k, name) };
+            k += 1;
+            if !self.used.contains(&rel.to_lowercase()) && !self.root.join(&rel).is_dir() { self.used.insert(rel.to_lowercase()); return Ok(rel); }
+        }
+    }
+
+    fn folder(&self, rel: &str) -> bool { std::fs::create_dir_all(self.root.join(rel)).is_ok() }
+
+    /// Puts a file in its place, by moving it if it is on the disk already.
+    fn put(&self, rel: &str, body: &[u8], disk: &str) -> Result<u64, String> {
+        let to = self.root.join(rel);
+        let bad = |e: std::io::Error| format!("can't write {}: {}", to.display(), e);
+        if disk.is_empty() { std::fs::write(&to, body).map_err(bad)?; return Ok(body.len() as u64); }
+        if std::fs::rename(disk, &to).is_err() { std::fs::copy(disk, &to).map_err(bad)?; }
+        std::fs::metadata(&to).map(|m| m.len()).map_err(bad)
+    }
+}
+
+const MARK: &str = "grand-archiver.json";
+
+/// The folder that belongs to an archive: `game_files` for `game.html`.
+pub fn folder_of(path: &str) -> String { format!("{}_files", path.strip_suffix(".html").unwrap_or(path)) }
+
+/// Whether the folder for a new archive may be written. One that this app made can be replaced; anything else is left alone.
+pub fn check(path: &str, form: u8, replace: bool) -> Result<(), String> {
+    let dir = if form == 1 { folder_of(path) } else { path.to_string() };
+    let p = std::path::Path::new(&dir);
+    if std::fs::symlink_metadata(p).is_err() { return Ok(()); }
+    let mut some = !p.is_dir();
+    if let Ok(mut l) = std::fs::read_dir(p) { some = l.next().is_some(); }
+    if !some || (replace && p.join(MARK).is_file()) { Ok(()) } else { Err(format!("{} is there already, and not empty", dir)) }
+}
+
+/// Moves a finished folder into its place.
+fn settle(part: &str, dir: &str) -> Result<(), String> {
+    let p = std::path::Path::new(dir);
+    if p.is_dir() { let r = if p.join(MARK).is_file() { std::fs::remove_dir_all(p) } else { std::fs::remove_dir(p) }; r.map_err(|e| format!("can't replace {}: {}", dir, e))?; }
+    std::fs::rename(part, dir).map_err(|e| format!("can't write {}: {}", dir, e))
+}
+
+/// An HTML file without the files in it. They go to a folder beside it, from where it reads each when it is needed.
+fn emit_folder(what: Contents, set: &Settings, path: &str) -> Result<u64, String> {
+    let dir = folder_of(path); let part = format!("{}.{:08x}.part", dir, crate::net::random() as u32);
+    std::fs::create_dir_all(&part).map_err(|e| format!("can't make {}: {}", part, e))?;
+    let r = fill(what, set, path, &dir, &part);
+    if r.is_err() { let _ = std::fs::remove_dir_all(&part); }
+    r
+}
+
+fn fill(what: Contents, set: &Settings, path: &str, dir: &str, part: &str) -> Result<u64, String> {
+    let Contents { files, disks, kinds: _, entries, pages, isolated, agent, only } = what;
+    let mut places = Places::new(std::path::Path::new(part));
+    let mut names: Vec<String> = vec![String::new(); files.len()];
+    let mut sizes: Vec<J> = vec![J::Num(0.0); files.len()];
+    let mut total = 0;
+    for e in &entries {
+        let b = match e.get("b") { J::Num(b) => *b as usize, _ => continue };
+        if b >= files.len() || !names[b].is_empty() { continue; }
+        names[b] = places.take(e.get("u").str(), e.get("t").str())?;
+        let n = places.put(&names[b], &files[b], &disks[b])?;
+        sizes[b] = J::Num(n as f64); total += n;
+    }
+    for b in 0..files.len() { if names[b].is_empty() { names[b] = places.take("", "")?; places.put(&names[b], &files[b], &disks[b])?; } }
+    let key = format!("{:016x}{:016x}", crate::net::random(), crate::net::random());
+    let name = std::path::Path::new(dir).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mark = json::obj(vec![("key", json::s(&key)), ("about", json::s("The files of an archive by The Grand Archiver. The HTML file beside this folder finds them by this one."))]).text();
+    std::fs::write(std::path::Path::new(part).join(MARK), mark.as_bytes()).map_err(|e| format!("can't write {}: {}", part, e))?;
+    let folder = json::obj(vec![("total", J::Num(total as f64)), ("name", json::s(&name)), ("key", json::s(&key)), ("files", J::Arr(names.iter().map(|n| json::s(n)).collect()))]);
+    let mut list: Vec<J> = Vec::new();
+    for p in &pages { list.push(json::obj(vec![("u", json::s(&p.0)), ("t", json::s(&p.1))])); }
+    let id = format!("{:x}", codec::hash(format!("{}{}", pages[0].0, agent).as_bytes()));
+    let title = if pages[0].1.is_empty() { pages[0].0.clone() } else { pages[0].1.clone() };
+    let index = json::obj(vec![
+        ("v", json::n(1)), ("folder", folder), ("id", json::s(&id)), ("pages", J::Arr(list)), ("isolated", J::Bool(isolated)), ("threads", json::s(&set.threads)), ("live", J::Bool(set.live)), ("links", J::Bool(set.keep_links)), ("snapshot", J::Bool(set.snapshot)),
+        ("agent", json::s(&agent)), ("only", only), ("sizes", J::Arr(sizes)), ("packed", J::Arr(Vec::new())), ("packs", json::n(0)), ("key", json::s(&key)), ("res", J::Arr(entries)),
+    ]);
+    let data = format!("<script type=\"application/json\" id=\"ga-index\">{}</script>\n", ascii(&index.text(), true));
+    let code = format!("{}\n{}", js::rewrite(THREADS, "", true).code, js::rewrite(RUNTIME, "", true).code);
+    let page = LOADER.replace("{{TITLE}}", &ascii(&html::encode(&title).replace('<', "&lt;"), false)).replace("{{CSP}}", policy(set)).replace("{{CHARSET}}", "utf-8").replace("{{AGAIN}}", "");
+    let (before, after) = match page.find("{{DATA}}") { Some(i) => (&page[..i], &page[i + 8..]), None => (page.as_str(), "") };
+    let page = format!("{}{}{}", before, data, after.replace("{{RUNTIME}}", &code));
+    settle(part, dir)?;
+    std::fs::write(path, page.as_bytes()).map_err(|e| format!("can't write {}: {}", path, e))?;
+    Ok(total + page.len() as u64)
+}
+
+/// Only the files that were chosen, as the server sent them.
+pub fn assets(cap: &Capture, rows: &[crate::choose::Row], progress: &Shared, dir: &str) -> Result<u64, String> {
+    let part = format!("{}.{:08x}.part", dir, crate::net::random() as u32);
+    std::fs::create_dir_all(&part).map_err(|e| format!("can't make {}: {}", part, e))?;
+    let mut places = Places::new(std::path::Path::new(&part));
+    let mut total = 0; let mut n = 0;
+    // One file asked for under several queries is saved once, if the answers were the same.
+    let mut had: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in rows {
+        // The page around a game is only fixed in an archive, which can't do without one.
+        if r.part || !r.on || (r.fixed && r.far) { continue; }
+        let x = &cap.res[r.res];
+        if x.status >= 400 || x.len() == 0 { continue; }
+        if x.disk.is_empty() && !had.insert(format!("{} {:x}", x.url.split('?').next().unwrap_or(""), codec::hash(&x.body))) { continue; }
+        let mime = if x.kind == "Document" { "text/html" } else if x.kind == "Script" { "text/javascript" } else { x.mime.as_str() };
+        let done = places.take(&x.url, mime).and_then(|rel| places.put(&rel, &x.body, &x.disk));
+        match done { Ok(k) => { total += k; n += 1; } Err(e) => { let _ = std::fs::remove_dir_all(&part); return Err(e); } }
+    }
+    if n == 0 { let _ = std::fs::remove_dir_all(&part); return Err("nothing was left to save".to_string()); }
+    settle(&part, dir)?;
+    say(progress, &format!("Saved {} files in a folder", n));
+    Ok(total)
+}
+
+fn policy(set: &Settings) -> &'static str { if set.live { "" } else { "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src data: blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; form-action 'none'; base-uri *\">" } }
 
 /// Writes what isn't ASCII as JSON or HTML escapes, so that the page's encoding doesn't matter.
 fn ascii(text: &str, json: bool) -> String {
@@ -380,11 +536,17 @@ fn ascii(text: &str, json: bool) -> String {
 }
 
 /// A path in a folder for an archive of an address, that nothing has yet.
-pub fn free_name(folder: &std::path::Path, url: &str) -> String {
+pub fn free_name(folder: &std::path::Path, url: &str, form: u8) -> String {
     let name = file_name(&if url.contains("://") { url.to_string() } else { format!("https://{}", url.trim()) });
-    let mut path = folder.join(name.as_str()); let mut k = 2;
-    while std::fs::metadata(&path).is_ok() { path = folder.join(format!("{} ({}).html", &name[..name.len() - 5], k)); k += 1; }
-    path.to_string_lossy().to_string()
+    let stem = &name[..name.len() - 5]; let mut k = 1;
+    loop {
+        let n = if k == 1 { stem.to_string() } else { format!("{} ({})", stem, k) };
+        let page = folder.join(format!("{}.html", n)).to_string_lossy().to_string();
+        let files = folder.join(n.as_str()).to_string_lossy().to_string();
+        let there = |p: &str| std::fs::symlink_metadata(p).is_ok();
+        if !there(&page) && !there(&folder_of(&page)) && !(form == 2 && there(&files)) { return if form == 2 { files } else { page }; }
+        k += 1;
+    }
 }
 
 /// `example.com-games-chess.html`, from an address.

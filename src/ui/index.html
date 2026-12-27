@@ -13,7 +13,7 @@ label.top,legend{font-weight:600;display:block;margin:0 0 6px;padding:0}fieldset
 textarea,input[type=text],input[type=number],select{font:inherit;color:inherit;background:var(--field);border:1px solid var(--line);border-radius:7px;padding:8px 10px;width:100%;min-width:0}
 #url{resize:none;display:block;overflow:hidden auto;font-size:17px;padding:11px 13px}
 :focus-visible{outline:2px solid var(--hot);outline-offset:2px}
-.pick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.pick.two{grid-template-columns:repeat(2,minmax(0,1fr))}@media(max-width:560px){.pick{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.pick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.pick.three{grid-template-columns:repeat(3,minmax(0,1fr))}.pick.two{grid-template-columns:repeat(2,minmax(0,1fr))}@media(max-width:560px){.pick{grid-template-columns:repeat(2,minmax(0,1fr))}.pick.three{grid-template-columns:minmax(0,1fr)}}
 .pick label{border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--card);cursor:pointer;display:block}.pick label:has(:checked){border-color:var(--hot);box-shadow:inset 0 0 0 1px var(--hot)}.pick label:has(:focus-visible){outline:2px solid var(--hot);outline-offset:2px}
 .pick input{position:absolute;opacity:0;pointer-events:none}.pick b{display:block;font-weight:600}.pick span{color:var(--soft);font-size:13px;display:block}
 details{margin-top:20px;border-top:1px solid var(--line);padding-top:12px}summary{cursor:pointer;font-weight:600}
@@ -44,6 +44,10 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 <label><input type="radio" name="scope" value="site"><b>Whole site</b><span>With subdomains</span></label>
 <label id="one"><input type="radio" name="scope" value="game"><b>Only the game</b><span>The game's frame filling the window. The page around it goes: its layout, text, pictures, videos and styles.</span></label></div>
 <div class="grid"><label class="check"><input type="checkbox" id="pick"><span>Let me choose the files<small>Before saving, shows everything that was found, with a tick for each. What you leave out under More options starts unticked.</small></span></label></div></fieldset>
+<fieldset><legend>What you get</legend><div class="pick three">
+<label><input type="radio" name="form" value="" checked><b>One HTML file</b><span>Everything in it. Opens with a double-click.</span></label>
+<label><input type="radio" name="form" value="folder"><b>HTML and a folder</b><span>For whole sites and games of gigabytes. The page asks for its folder once, and reads files as it needs them.</span></label>
+<label><input type="radio" name="form" value="files"><b>Just the files</b><span>The site's files in a folder, as they were sent. Nothing to open them with.</span></label></div></fieldset>
 <fieldset><legend>Who opens it</legend><div class="pick two">
 <label><input type="radio" name="manual" value="" checked><b>The archiver</b><span>Loads, scrolls and presses play in the background</span></label>
 <label><input type="radio" name="manual" value="1"><b>You</b><span>Use the site in a window; whatever loads is kept. Best for games with levels.</span></label></div></fieldset>
@@ -71,14 +75,14 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 'use strict';
 const $ = i => document.getElementById(i), token = new URLSearchParams(location.search).get('t'); history.replaceState(null, '', '/'); if (token) sessionStorage.t = token;
 const api = async (path, body) => { const r = await fetch('/api/' + path, {method: 'POST', headers: {'x-token': sessionStorage.t || ''}, body: JSON.stringify(body || {})}); const j = await r.json(); if (j.error) throw Error(j.error); return j; };
-const size = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+const size = n => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
 let first = true, shown = 0, last = '', from = null;
 const fail = e => { $('job').hidden = false; $('status').textContent = e.message; $('status').className = 'bad'; };
 const list = async () => {
   const j = await api('library'); $('list').textContent = ''; $('empty').hidden = j.items.length > 0;
   for (const a of j.items) {
     const d = document.createElement('div'); d.className = 'item'; const b = document.createElement('b'), s = document.createElement('span'), r = document.createElement('div'); r.className = 'row';
-    b.textContent = a.title || a.name; s.textContent = a.name + ', ' + size(a.size);
+    b.textContent = a.title || a.name; s.textContent = a.name + (a.folder ? ' and its folder, ' : ', ') + size(a.size);
     const btn = (t, f, hint) => { const x = document.createElement('button'); x.textContent = t; if (hint) x.title = hint; x.onclick = () => f().catch(fail); r.append(x); };
     btn('Open', () => api('open', {name: a.name})); if (a.isolated) btn('Open with real threads', () => api('serve', {name: a.name}), 'Serves the file from this app, so that the browser allows SharedArrayBuffer. Faster than imaginary threads.');
     if (!a.small && a.size > 200000) btn('Make smaller', () => { shown = 0; $('log').textContent = ''; return api('shrink', {name: a.name}).then(() => { last = 'started'; }); }, 'Compresses it anew, as hard as possible. It then takes longer to open the first time.');
@@ -95,6 +99,7 @@ const setup = async () => {
     if (o.browser && s.browsers.includes(o.browser)) $('browser').value = o.browser;
     for (const c of document.getElementsByName('skip')) c.checked = (o.skip || []).includes(c.value);
     for (const c of document.getElementsByName('scope')) c.checked = c.value == (o.scope || 'page');
+    for (const c of document.getElementsByName('form')) c.checked = c.value == (o.form || '');
   }
   $('nobrowser').hidden = s.browsers.length > 0; $('go').disabled = !s.browsers.length;
 };
@@ -145,12 +150,12 @@ const poll = async () => {
 };
 $('form').onsubmit = async e => {
   e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
-  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), pick: $('pick').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), form: f.get('form'), pick: $('pick').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
   catch (x) { fail(x); $('go').disabled = false; }
 };
 $('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };
 $('folder').onchange = () => api('folder', {folder: $('folder').value}).then(list).catch(fail);
-const scoped = () => { const on = new FormData($('form')).get('scope') == 'game'; $('bare').disabled = !on; $('barebox').style.opacity = on ? '' : .5; }; for (const c of document.getElementsByName('scope')) c.addEventListener('change', scoped);
+const scoped = () => { const on = new FormData($('form')).get('scope') == 'game'; $('bare').disabled = !on; $('barebox').style.opacity = on ? '' : .5; $('compress').disabled = !!new FormData($('form')).get('form'); }; for (const c of document.querySelectorAll('[name=scope],[name=form]')) c.addEventListener('change', scoped);
 const grow = () => { const u = $('url'); u.style.height = 'auto'; u.style.height = Math.min(u.scrollHeight + 2, 240) + 'px'; }; $('url').oninput = grow; $('url').onkeydown = e => { if (e.key == 'Enter' && !e.shiftKey) { e.preventDefault(); $('form').requestSubmit(); } };
 setup().then(scoped).then(list).then(poll).catch(fail);
 </script></body></html>
