@@ -38,6 +38,8 @@ const HELP: &str = "The Grand Archiver
   --files              only the files, in a folder, as the site sent them; no page to open them with
   -o, --out FILE       where to write it (default: a name from the address, here); a folder for several addresses
   --scope SCOPE        page (default), path, host, or site (the host and its subdomains)
+  --only PLACE         follow links only into this folder or subdomain, as in /games, wiki.example.com, example.com/blog or
+                       *.example.com; can be given more than once; the address itself is always archived
   --pages N            the most pages to visit (default 50)
   --wait SECONDS       the most time a page gets to settle (default 30)
   --manual             show the browser and record what you do, until you press Enter
@@ -143,6 +145,7 @@ fn command(args: &[String]) -> Result<(), String> {
             "--no-page-code" => { set.game = true; set.bare = true; }
             "--keep" => { set.keep.push(value(i)?); i += 1; }
             "--drop" => { set.drop.push(value(i)?); i += 1; }
+            "--only" => { set.scope = Scope::Only; set.only.push(value(i)?); i += 1; }
             "--exclude" => { set.exclude.push(value(i)?); i += 1; }
             "--keep-profile" => set.keep_profile = true,
             "--manual" => set.manual = true,

@@ -75,7 +75,7 @@ pub fn join(base: &str, link: &str) -> Option<String> {
 pub fn strip_hash(text: &str) -> &str { match text.find('#') { Some(i) => &text[..i], None => text } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Scope { Page, Path, Host, Site }
+pub enum Scope { Page, Path, Host, Site, Only }
 
 /// The last two labels of a host, or three for the likes of `co.uk`.
 pub fn site(host: &str) -> String {
@@ -88,7 +88,7 @@ pub fn site(host: &str) -> String {
 
 pub fn in_scope(scope: Scope, start: &Url, u: &Url) -> bool {
     match scope {
-        Scope::Page => u.bare() == start.bare(),
+        Scope::Page | Scope::Only => u.bare() == start.bare(),
         Scope::Host => u.host == start.host,
         Scope::Site => site(u.name()) == site(start.name()),
         Scope::Path => {
@@ -96,6 +96,38 @@ pub fn in_scope(scope: Scope, start: &Url, u: &Url) -> bool {
             u.host == start.host && (u.path == start.path || u.path.starts_with(folder.as_str()) || format!("{}/", u.path) == start.path)
         }
     }
+}
+
+/// A place that the user named: a folder of a host, or all of one. `below` takes in its subdomains.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Place { pub host: String, pub path: String, pub below: bool }
+
+fn plain(host: &str) -> &str { host.strip_prefix("www.").unwrap_or(host) }
+
+/// Reads `/games`, `wiki.example.com`, `example.com/blog`, `*.example.com` or a whole address.
+pub fn place(text: &str, start: &Url) -> Result<Place, String> {
+    let t = text.trim();
+    if t.starts_with('/') && !t.starts_with("//") {
+        let u = parse(&format!("{}://{}{}", start.scheme, start.host, t)).ok_or_else(|| format!("can't read {}", t))?;
+        return Ok(Place { host: u.host, path: u.path, below: false });
+    }
+    let (below, t) = match t.strip_prefix("*.") { Some(r) => (true, r), None => (false, t) };
+    let full = if t.contains("://") { t.to_string() } else { format!("{}://{}", start.scheme, t.trim_start_matches('/')) };
+    let u = parse(&full).ok_or_else(|| format!("can't read {}; write it as /folder or sub.example.com", text))?;
+    if !u.host.contains('.') && !u.name().eq_ignore_ascii_case("localhost") { return Err(format!("is {} a folder or a subdomain? Write /{} or {}.{}", t, t, t, site(start.name()))); }
+    // A host without its port means the one that the site has.
+    let port = &start.host[start.name().len()..];
+    let host = if u.host.contains(':') || port.is_empty() || site(u.name()) != site(start.name()) { u.host.clone() } else { format!("{}{}", u.host, port) };
+    Ok(Place { host, path: u.path, below })
+}
+
+impl Place {
+    pub fn has(&self, u: &Url) -> bool {
+        let (a, b) = (plain(&self.host), plain(&u.host));
+        let folder = self.path.trim_end_matches('/');
+        (a == b || (self.below && b.ends_with(format!(".{}", a).as_str()))) && (u.path.trim_end_matches('/') == folder || u.path.starts_with(format!("{}/", folder).as_str()))
+    }
+    pub fn address(&self, scheme: &str) -> String { format!("{}://{}{}", scheme, self.host, self.path) }
 }
 
 /// Files that a browser would download or show bare; they are assets, not pages to crawl.

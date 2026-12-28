@@ -26,7 +26,7 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 .good{color:var(--good)}.bad{color:var(--bad)}
 .item{border-top:1px solid var(--line);padding:11px 0}.item b{display:block;overflow-wrap:anywhere;font-weight:600}.item span{color:var(--soft);font-size:13px}.item .row{margin-top:7px;gap:7px}.item button{padding:4px 10px;font-size:13px}
 #empty{color:var(--soft)}.warn{border:1px solid var(--bad);border-radius:9px;padding:12px 14px;margin-bottom:18px}
-#one{grid-column:1/-1}
+.half{grid-column:span 2}#only{resize:vertical;display:block}
 #choose,#parts{max-width:1120px;margin:0 auto;padding:28px;display:flex;flex-direction:column;height:100vh;gap:14px}#choose h1,#parts h1{margin:0}#choose p,#parts p{margin:0;color:var(--soft)}
 #sorts{display:flex;flex-direction:column;gap:8px}#sorts>div{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:baseline}#sorts b{min-width:150px;font-weight:600}#choose input[type=checkbox],#parts input[type=checkbox]{accent-color:var(--hot);margin:0;flex:none}#sorts input{margin-right:5px!important}#sorts small,.f small{color:var(--soft)}
 #rows,#partsrows{flex:1;min-height:160px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
@@ -43,7 +43,9 @@ button.main{background:var(--hot);border-color:var(--hot);color:var(--hot-text);
 <label><input type="radio" name="scope" value="path"><b>This path</b><span>Pages below it</span></label>
 <label><input type="radio" name="scope" value="host"><b>This host</b><span>Every page it links</span></label>
 <label><input type="radio" name="scope" value="site"><b>Whole site</b><span>With subdomains</span></label>
-<label id="one"><input type="radio" name="scope" value="game"><b>Only the game</b><span>The game's frame filling the window. The page around it goes: its layout, text, pictures, videos and styles.</span></label></div>
+<label class="half"><input type="radio" name="scope" value="only"><b>Only what I list</b><span>The folders and subdomains that you type in, and nothing else of the site.</span></label>
+<label class="half"><input type="radio" name="scope" value="game"><b>Only the game</b><span>The game's frame filling the window, without the page around it.</span></label></div>
+<div id="onlybox" hidden style="margin-top:12px"><label class="top" for="only">Folders and subdomains to include</label><textarea id="only" rows="3" spellcheck="false" placeholder="/games&#10;wiki.example.com&#10;example.com/blog"></textarea><small style="color:var(--soft)">One on each line. A folder takes in all pages below it, and *.example.com all subdomains. The address above is always archived too.</small></div>
 <div class="grid"><label class="check" id="scanbox"><input type="checkbox" id="scan" checked><span>Let me choose the parts<small>First looks for the site's subdomains and folders, then lets you leave out those you don't want, such as a wiki or a blog. For more than one page.</small></span></label>
 <label class="check"><input type="checkbox" id="pick"><span>Let me choose the files<small>Before saving, shows everything that was found, with a tick for each. What you leave out under More options starts unticked.</small></span></label>
 <label class="check"><input type="checkbox" id="deep"><span>Look for everything<small>Also finds what the site didn't load yet, such as later levels: counts numbered files on, reads lists and compiled programs, and has game engines load all they know. Takes longer and asks the server for more.</small></span></label></div></fieldset>
@@ -176,19 +178,19 @@ const poll = async () => {
       $('stats').textContent = j.state == 'downloading' ? '' : j.state == 'scanning' ? `${count(j.pages)} found` : `${j.pages} page${j.pages == 1 ? '' : 's'}${j.queued ? ` (${j.queued} waiting)` : ''}, ${j.files} files, ${size(j.bytes)}` + (j.state == 'done' ? `. Archive: ${size(j.size)}` + (j.missed ? `. ${j.missed} files couldn't be fetched` : '') : '');
       const box = $('log'), end = box.scrollTop + box.clientHeight > box.scrollHeight - 20; if (j.log.length) box.append(j.log.join('\n') + '\n'); shown = j.next; if (end) box.scrollTop = box.scrollHeight;
     }
-    $('go').disabled = busy || !$('browser').options.length; $('go').textContent = busy ? 'Working' : 'Archive'; $('cancel').hidden = !busy || j.state == 'packing' || j.state == 'downloading'; $('finish').hidden = j.state != 'recording' && j.state != 'scanning'; $('finish').textContent = j.state == 'scanning' ? 'Enough, show them' : 'Finish';
+    $('go').disabled = busy || !$('browser').options.length; $('go').textContent = busy ? 'Working' : 'Archive'; $('cancel').hidden = !busy || j.state == 'packing' || j.state == 'downloading'; $('finish').hidden = j.state != 'recording' && j.state != 'scanning'; $('finish').textContent = j.state == 'scanning' ? 'That’s enough' : 'Finish';
     if (j.state != last) { if (last && !busy) { list(); setup(); } last = j.state; }
   } catch (e) { if (e instanceof TypeError) { $('job').hidden = false; $('status').textContent = 'The app has stopped. Start it again to go on.'; $('status').className = 'bad'; } }
   setTimeout(poll, 500);
 };
 $('form').onsubmit = async e => {
   e.preventDefault(); const f = new FormData($('form')); shown = 0; $('log').textContent = '';
-  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), form: f.get('form'), pick: $('pick').checked, scan: $('scan').checked, deep: $('deep').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
+  try { $('go').disabled = true; await api('start', {url: $('url').value.trim(), scope: f.get('scope'), only: $('only').value, form: f.get('form'), pick: $('pick').checked, scan: $('scan').checked, deep: $('deep').checked, bare: $('bare').checked && f.get('scope') == 'game', manual: !!f.get('manual'), folder: $('folder').value, pages: +$('pages').value, wait: +$('wait').value, threads: $('threads').value, compress: $('compress').value, browser: $('browser').value, snapshot: $('snapshot').checked, links: $('links').checked, live: $('live').checked, minify: $('minify').checked, profile: $('profile').checked, exclude: $('exclude').value, skip: f.getAll('skip')}); last = 'started'; }
   catch (x) { fail(x); $('go').disabled = false; }
 };
 $('finish').onclick = () => api('finish').catch(fail); $('cancel').onclick = () => api('cancel').catch(fail); $('reveal').onclick = () => api('reveal').catch(fail); $('fetch').onclick = () => { shown = 0; api('download').catch(fail); };
 $('folder').onchange = () => api('folder', {folder: $('folder').value}).then(list).catch(fail);
-const scoped = () => { const d = new FormData($('form')), many = ['path', 'host', 'site'].includes(d.get('scope')) && !d.get('manual'); $('scan').disabled = !many; $('scanbox').style.opacity = many ? '' : .5; const on = new FormData($('form')).get('scope') == 'game'; $('bare').disabled = !on; $('barebox').style.opacity = on ? '' : .5; $('compress').disabled = !!new FormData($('form')).get('form'); }; for (const c of document.querySelectorAll('[name=scope],[name=form],[name=manual]')) c.addEventListener('change', scoped);
+const scoped = () => { const d = new FormData($('form')), many = ['path', 'host', 'site'].includes(d.get('scope')) && !d.get('manual'); $('scan').disabled = !many; $('onlybox').hidden = d.get('scope') != 'only'; $('scanbox').style.opacity = many ? '' : .5; const on = new FormData($('form')).get('scope') == 'game'; $('bare').disabled = !on; $('barebox').style.opacity = on ? '' : .5; $('compress').disabled = !!new FormData($('form')).get('form'); }; for (const c of document.querySelectorAll('[name=scope],[name=form],[name=manual]')) c.addEventListener('change', scoped);
 const grow = () => { const u = $('url'); u.style.height = 'auto'; u.style.height = Math.min(u.scrollHeight + 2, 240) + 'px'; }; $('url').oninput = grow; $('url').onkeydown = e => { if (e.key == 'Enter' && !e.shiftKey) { e.preventDefault(); $('form').requestSubmit(); } };
 setup().then(scoped).then(list).then(poll).catch(fail);
 </script></body></html>

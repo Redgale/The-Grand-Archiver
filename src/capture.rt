@@ -34,6 +34,7 @@ pub struct Settings {
     pub pick: bool,         // let the user choose from the list of files before packing
     pub keep: Vec<String>,  // files with any of these in their address stay, whatever their kind
     pub drop: Vec<String>,  // and these go
+    pub only: Vec<String>,  // with Scope::Only: the folders and hosts to archive
     pub scan: bool,         // first find out what the site is made of, and let the user choose the parts
     pub exclude: Vec<String>, // links with any of these in them aren't followed
     pub keep_profile: bool, // use one browser profile each time, so that sign-ins last
@@ -48,7 +49,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(url: &str) -> Settings {
         Settings { url: url.to_string(), scope: Scope::Page, max_pages: 50, wait: 30, manual: false, play: true, deep: false, snapshot: false, minify: true,
-            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), form: 0, spill: String::new(), base64: false, compress: 0, exclude: Vec::new(), scan: false, keep_profile: false, browser: String::new(), out: String::new() }
+            threads: "auto".to_string(), live: false, keep_links: false, skip: Vec::new(), game: false, bare: false, pick: false, keep: Vec::new(), drop: Vec::new(), form: 0, spill: String::new(), base64: false, compress: 0, exclude: Vec::new(), scan: false, only: Vec::new(), keep_profile: false, browser: String::new(), out: String::new() }
     }
 }
 
@@ -192,6 +193,7 @@ struct Worker {
     luck: HashMap<String, (usize, usize)>, // folders, with the guesses that were right, and those that were wrong since the last one
     open: HashMap<(String, String), bool>, // folders, and whether their server has an answer for any name
     tired: usize,
+    places: Vec<urls::Place>,        // what is to be archived, if the user listed it
     glanced: HashMap<String, usize>, // corners of the site, and how often the scan was there
     session: String,          // the page's own session
     aside: Option<(String, String)>, // the session and the frame of an empty tab
@@ -258,7 +260,7 @@ fn worker(set: &Settings, progress: &Shared) -> Result<Worker, String> {
     let _ = b.call("", "Browser.setDownloadBehavior", json::obj(vec![("behavior", json::s("deny"))]), SHORT);
     Ok(Worker {
         b, set: set.clone(), progress: progress.clone(), cap: Capture { res: Vec::new(), pages: Vec::new(), isolated: false, agent, missed: Vec::new(), game: J::Null, outside: HashMap::new(), off: Vec::new(), only: J::Null },
-        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), hints: Vec::new(), slow: 0, again: Vec::new(), open: HashMap::new(), luck: HashMap::new(), sure: HashSet::new(), tired: 0, glanced: HashMap::new(), session: String::new(), aside: None, aside_target: String::new(), sessions: Vec::new(),
+        index: HashSet::new(), flights: HashMap::new(), bodies: HashMap::new(), lengths: HashMap::new(), spilled: 0, whole: Vec::new(), tried: HashSet::new(), guessed: HashSet::new(), hints: Vec::new(), slow: 0, again: Vec::new(), open: HashMap::new(), luck: HashMap::new(), sure: HashSet::new(), tired: 0, places: Vec::new(), glanced: HashMap::new(), session: String::new(), aside: None, aside_target: String::new(), sessions: Vec::new(),
         frame: String::new(), loaded: false, quiet: Instant::now(), asked: HashMap::new(), above: HashMap::new(), homes: HashMap::new(), visited: Vec::new(),
     })
 }
@@ -278,7 +280,23 @@ impl Worker {
         // What the scan found comes last, after what the pages link to; of each part, one page comes sooner.
         let mut later: VecDeque<String> = VecDeque::new();
         let mut soon: Vec<String> = Vec::new();
-        if self.set.scan && self.set.scope != Scope::Page && !self.set.manual {
+        let mut named: HashSet<String> = HashSet::new();
+        if self.set.scope == Scope::Only {
+            for t in self.set.only.clone() { let p = urls::place(&t, start)?; self.places.push(p); }
+            if self.places.is_empty() { return Err("name at least one folder or subdomain to archive".to_string()); }
+            if !self.set.manual {
+                let (_, found) = self.scan(start)?;
+                self.progress.lock().state = "running".to_string();
+                let mut had: HashSet<usize> = HashSet::new();
+                for u in found {
+                    let i = match urls::parse(&u) { Some(x) => self.places.iter().position(|p| p.has(&x)), None => None };
+                    if let Some(i) = i { if had.insert(i) { soon.push(u); } else { later.push_back(u); } }
+                }
+                // Where nothing was found, the place itself is tried.
+                for (i, p) in self.places.iter().enumerate() { if !had.contains(&i) { let a = p.address(&start.scheme); if named.insert(a.clone()) { soon.push(a); } } }
+            }
+        }
+        if self.set.scan && !matches!(self.set.scope, Scope::Page | Scope::Only) && !self.set.manual {
             let (p, found) = self.scan(start)?;
             parts = self.choose(p)?;
             let mut had: HashSet<usize> = HashSet::new();
@@ -299,9 +317,14 @@ impl Worker {
                     if self.set.scope != Scope::Page && !self.set.manual {
                         for l in links {
                             if let Some(u) = urls::parse(&l) {
-                                if (urls::in_scope(self.set.scope, &scope_from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && scan::allows(&parts, &u.bare()) && !self.set.exclude.iter().any(|x| u.bare().contains(x.as_str())) && seen.insert(u.bare()) { queue.push_back(u.bare()); }
+                                if self.fits(&scope_from, start, &u) && urls::looks_like_page(&u) && scan::allows(&parts, &u.bare()) && !self.set.exclude.iter().any(|x| u.bare().contains(x.as_str())) && seen.insert(u.bare()) { queue.push_back(u.bare()); }
                             }
                         }
+                    }
+                    // A folder needn't have a page of its own. What the server says instead isn't wanted.
+                    if count > 1 && named.contains(&url) {
+                        let lost = match self.cap.pages.last() { Some(p) => self.cap.res.iter().any(|r| r.url == p.url && r.method == "GET" && r.status >= 400), None => false };
+                        if lost && self.cap.pages.len() > 1 { let _ = self.cap.pages.pop(); }
                     }
                     for u in std::mem::take(&mut soon) { if seen.insert(u.clone()) { queue.push_back(u); } }
                 }
@@ -319,11 +342,16 @@ impl Worker {
         Ok(())
     }
 
+    /// Whether an address is in what the user asked for. A start address that redirects counts as both.
+    fn fits(&self, from: &urls::Url, start: &urls::Url, u: &urls::Url) -> bool {
+        urls::in_scope(self.set.scope, from, u) || urls::in_scope(self.set.scope, start, u) || self.places.iter().any(|p| p.has(u))
+    }
+
     /// Finds out what the site is made of, from its links and sitemaps. Only looks at a few pages of each folder, and keeps nothing.
     /// Gives the parts, and all the pages it knows of.
     fn scan(&mut self, start: &urls::Url) -> Result<(Vec<Part>, Vec<String>), String> {
         self.progress.lock().state = "scanning".to_string();
-        say(&self.progress, "Looking for the site's subdomains and folders");
+        say(&self.progress, if self.places.is_empty() { "Looking for the site's subdomains and folders" } else { "Looking for the pages in what you listed" });
         let end = Instant::now() + Duration::from_secs(40);
         let (here, shown) = self.glance(&start.text(), Duration::from_secs(self.set.wait.clamp(5, 20)))?;
         let from = urls::parse(&here).unwrap_or(start.clone());
@@ -339,17 +367,30 @@ impl Worker {
         let (mut read, mut mapped, mut refused, mut plain) = (0, 0, 0, 0);
         let mut news: Vec<String> = shown.clone();
         news.push(from.bare());
+        // A part of a site may not link to its main address.
+        let mut tops: Vec<String> = Vec::new();
+        if self.set.scope == Scope::Site {
+            let port = &from.host[from.name().len()..];
+            let main = urls::site(from.name());
+            for h in [format!("{}{}", main, port), format!("www.{}{}", main, port)] { if h != from.host { let t = format!("{}://{}/", from.scheme, h); pages.push(t.clone()); tops.push(t); } }
+        }
+        for p in &self.places {
+            let a = p.address(&from.scheme);
+            // Some servers know a folder only with the stroke at its end, others only without.
+            let other = if a.ends_with('/') { a.trim_end_matches('/').to_string() } else { format!("{}/", a) };
+            for t in if p.path == "/" { vec![a] } else { vec![a, other] } { if !tops.contains(&t) { pages.push(t.clone()); tops.push(t); } }
+            for f in ["robots.txt", "sitemap.xml"] { maps.push_back(format!("{}://{}/{}", from.scheme, p.host, f)); }
+        }
         loop {
             for l in std::mem::take(&mut news) {
                 let u = match urls::parse(&l) { Some(u) => u, None => continue };
-                if found.len() >= 100_000 || !(urls::in_scope(self.set.scope, &from, &u) || urls::in_scope(self.set.scope, start, &u)) || !urls::looks_like_page(&u) || u.path.starts_with("/cdn-cgi/") { continue; }
+                if found.len() >= 100_000 || !self.fits(&from, start, &u) || !urls::looks_like_page(&u) || u.path.starts_with("/cdn-cgi/") { continue; }
                 let bare = u.bare();
                 if self.set.exclude.iter().any(|x| bare.contains(x.as_str())) || !had.insert(bare.clone()) { continue; }
                 if hosts.len() < 60 && hosts.insert(u.host.clone()) {
-                    maps.push_back(format!("{}://{}/robots.txt", u.scheme, u.host));
-                    maps.push_back(format!("{}://{}/sitemap.xml", u.scheme, u.host));
+                    for f in ["robots.txt", "sitemap.xml"] { let m = format!("{}://{}/{}", u.scheme, u.host, f); if !maps.contains(&m) { maps.push_back(m); } }
                     let top = format!("{}://{}/", u.scheme, u.host);
-                    if urls::parse(&top).map(|t| urls::in_scope(self.set.scope, &from, &t)).unwrap_or(false) && !pages.contains(&top) { pages.push(top); }
+                    if urls::parse(&top).map(|t| urls::in_scope(self.set.scope, &from, &t)).unwrap_or(false) && self.places.is_empty() && !pages.contains(&top) { pages.push(top); }
                 }
                 // Looking through a long list for the next page takes time, and no corner needs more than a few.
                 let n = looked.entry(scan::corner(&bare)).or_insert(0);
@@ -377,6 +418,7 @@ impl Worker {
             for (i, status, body) in self.read(&s, &frame, &list)? {
                 if status == 429 || status == 503 { refused += 1; }
                 if status >= 400 { continue; }
+                if tops.contains(&list[i]) { let t = list[i].trim_end_matches('/'); if !news.iter().chain(found.iter()).any(|x| x.trim_end_matches('/') == t) { news.push(list[i].clone()); } }
                 let t = scan::text(&body);
                 if !group[i].1 { let mut l = scan::links(&t, &list[i]); if list[i] == from.bare() { plain = l.len(); } news.append(&mut l); }
                 else if list[i].ends_with("/robots.txt") { for m in scan::named(&t) { if !maps.contains(&m) { maps.push_front(m); } } }
@@ -392,7 +434,7 @@ impl Worker {
                 let u = found[k].clone(); k += 1;
                 if !done.insert(scan::corner(&u)) { continue; }
                 if let Ok((_, l)) = self.glance(&u, Duration::from_secs(8)) {
-                    for l in l { if let Some(u) = urls::parse(&l) { let bare = u.bare(); if (urls::in_scope(self.set.scope, &from, &u) || urls::in_scope(self.set.scope, start, &u)) && urls::looks_like_page(&u) && !self.set.exclude.iter().any(|x| bare.contains(x.as_str())) && had.insert(bare.clone()) { found.push(bare); } } }
+                    for l in l { if let Some(u) = urls::parse(&l) { let bare = u.bare(); if self.fits(&from, start, &u) && urls::looks_like_page(&u) && !self.set.exclude.iter().any(|x| bare.contains(x.as_str())) && had.insert(bare.clone()) { found.push(bare); } } }
                 }
                 self.progress.lock().pages = found.len();
             }
@@ -454,7 +496,9 @@ impl Worker {
             out = (l[0].str().to_string(), l[2].arr().iter().map(|u| u.str().to_string()).collect());
             if out.1.len() == last { same += 1; } else { same = 0; last = out.1.len(); }
             // Links that a script adds come a little after the page.
-            if l[1].bool() && same >= if out.1.is_empty() { 6 } else { 3 } { break; }
+            // Until some lead to more of the site, those that matter may be yet to come.
+            let own = urls::parse(&out.0).map(|h| out.1.iter().filter(|u| urls::parse(u).map(|u| u.bare() != h.bare() && urls::in_scope(self.set.scope, &h, &u)).unwrap_or(false)).count()).unwrap_or(0);
+            if l[1].bool() && same >= if own < 3 { 12 } else { 3 } { break; }
         }
         Ok(out)
     }

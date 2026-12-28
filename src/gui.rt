@@ -172,16 +172,27 @@ fn set_folder(app: &App, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The places that the user listed, each of them readable.
+fn check_only(text: &str, url: &str) -> Result<Vec<String>, String> {
+    let list: Vec<String> = text.split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
+    if list.is_empty() { return Err("List at least one folder or subdomain, such as /games or wiki.example.com.".to_string()); }
+    let first = url.split_whitespace().next().unwrap_or("");
+    let first = if first.contains("://") { first.to_string() } else { format!("https://{}", first) };
+    if let Some(u) = crate::urls::parse(&first) { for x in &list { let _ = crate::urls::place(x, &u)?; } }
+    Ok(list)
+}
+
 fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
     let url = j.get("url").str().trim().to_string();
     if url.is_empty() { return Err("Enter an address first.".to_string()); }
     let mut set = Settings::new(&url);
-    set.scope = match j.get("scope").str() { "path" => Scope::Path, "host" => Scope::Host, "site" => Scope::Site, _ => Scope::Page };
+    set.scope = match j.get("scope").str() { "path" => Scope::Path, "host" => Scope::Host, "site" => Scope::Site, "only" => Scope::Only, _ => Scope::Page };
+    if set.scope == Scope::Only { set.only = check_only(j.get("only").str(), &url)?; }
     set.game = j.get("scope").str() == "game";
     set.bare = j.get("bare").bool();
     set.pick = j.get("pick").bool();
     set.manual = j.get("manual").bool();
-    set.scan = j.get("scan").bool() && !set.game && !set.manual && set.scope != Scope::Page;
+    set.scan = j.get("scan").bool() && !set.game && !set.manual && !matches!(set.scope, Scope::Page | Scope::Only);
     set.max_pages = j.get("pages").int().clamp(1, 100000) as usize;
     set.wait = j.get("wait").int().clamp(3, 600) as u64;
     set.snapshot = j.get("snapshot").bool();
@@ -200,7 +211,7 @@ fn start(app: &Arc<App>, j: &J) -> Result<(), String> {
     if browser::find_all().contains(&wanted) { set.browser = wanted; }
     set_folder(app, j.get("folder").str())?;
     // What was chosen is there again the next time.
-    if let J::Obj(items) = j { let mut keep = Vec::new(); for (k, v) in items { if k != "url" && k != "folder" { keep.push((k.clone(), v.clone())); } } *app.options.lock() = J::Obj(keep); save(app); }
+    if let J::Obj(items) = j { let mut keep = Vec::new(); for (k, v) in items { if k != "url" && k != "folder" && k != "only" { keep.push((k.clone(), v.clone())); } } *app.options.lock() = J::Obj(keep); save(app); }
     let folder = app.folder.lock().clone();
     claim(app)?;
     { let mut g = app.progress.lock(); *g = Progress::new(); g.state = "running".to_string(); }

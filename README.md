@@ -65,9 +65,11 @@ From a terminal, `--keep TEXT` keeps files with that in their address, or such b
 
 Before it archives more than one page, the app looks at what the site is made of and lists its subdomains and folders, with how many pages it found in each. Untick what you don't want, such as a wiki, a blog or other languages. You can also change the most pages there.
 
-It finds pages in sitemaps and in links, and looks at a few pages of each folder, for at most about a minute. **Enough, show them** ends that sooner. What it missed counts to the line for the rest of its host. Pictures and other files that a page uses are saved in any case, also from a host that you unticked. If **Let me choose the parts** is off, it follows every link right away, as the command does.
+It finds pages in sitemaps and in links, and looks at a few pages of each folder, for at most about a minute. **That’s enough** ends that sooner. What it missed counts to the line for the rest of its host. Pictures and other files that a page uses are saved in any case, also from a host that you unticked. If **Let me choose the parts** is off, it follows every link right away, as the command does.
 
 From a terminal, `grand-archiver scan URL` prints the list. Leave parts out with `--exclude //wiki.example.com/` or `--exclude example.com/blog`.
+
+If you know what you want, choose **Only what I list** instead and type the folders and subdomains, one on each line: `/games`, `wiki.example.com`, `example.com/blog`, or `*.example.com` for all subdomains. The app first looks for their pages in the same way. Links to anything else aren't followed. The address itself is always archived, as the page to begin with. From a terminal, that is `--only /games --only wiki.example.com`.
 
 ### Leaving out kinds of files
 
